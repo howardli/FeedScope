@@ -51,6 +51,21 @@ def _no_browser_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_browser_profile(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """浏览器 profile 指进临时目录：开跑前那道「profile 被谁占着」的检查
+    （core.browser.drop_stale_locks）读的是 profile 里的 SingletonLock——不隔离
+    就是去看真实目录，用户正开着 feedscope 时用例误报「profile 正被另一个进程
+    使用」，没开着时还会顺手清真实目录里的锁文件。要验锁本身的用例自己再
+    monkeypatch 成夹具目录（见 test_browser / test_single_instance）。"""
+    from feedscope.core import browser
+
+    profile = tmp_path_factory.mktemp("fs-browser-profile") / "chromium-profile"
+    monkeypatch.setattr(browser, "PROFILE_DIR", profile)
+
+
+@pytest.fixture(autouse=True)
 def _no_system_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """测试不碰系统剪贴板（pbcopy 等）：自动探测的候选表清空，Ctrl+Y 走 OSC 52
     回退——替身拦 app.copy_to_clipboard 即可断言（见 test_theme）。探测逻辑

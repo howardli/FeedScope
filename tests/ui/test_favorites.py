@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from textual.widgets import Input, Label, ListView
+from textual.widgets import Label
 
 from feedscope.core.models import FeedItem
 from feedscope.core.registry import _REGISTRY
@@ -12,24 +12,27 @@ from feedscope.ui.app import FeedScopeApp
 from feedscope.ui.screens.detail import DetailScreen
 from feedscope.ui.screens.favorites import FavoritesScreen
 from feedscope.ui.screens.main import MainScreen
+from feedscope.ui.virtual_list import VirtualList
 from tests.support.stubs import StubSourceTwo
-from tests.support.tui import last_notification, settle
+from tests.support.tui import filter_by, last_notification, main_list, row_line, row_marks, settle
+
+
+def _fav_list(app: FeedScopeApp) -> VirtualList:
+    """收藏屏的列表（经 app.screen 查：app.query_one 落在默认屏上）。"""
+    return app.screen.query_one("#fav-list", VirtualList)
 
 
 def _rows(app: FeedScopeApp, view_id: str = "#feed") -> list[str]:
     """指定列表逐行的圆点内容（主屏 #feed / 收藏屏 #fav-list）。
 
-    app.query_one 落在默认屏（MainScreen）上：收藏屏的部件要经 app.screen
-    查；settle 轮询期当前屏可能短暂不是收藏屏，查不到按空表重试。
-    """
+    settle 轮询期当前屏可能短暂不是收藏屏，查不到按空表重试。"""
     from textual.css.query import NoMatches
 
     try:
-        base = app.screen if view_id == "#fav-list" else app
-        view = base.query_one(view_id, ListView)
+        view = _fav_list(app) if view_id == "#fav-list" else main_list(app)
     except NoMatches:
         return []
-    return [str(row.query_one(".item-mark", Label).content) for row in view.children]
+    return row_marks(view)
 
 
 def test_star_from_main_browse_and_unstar(stub_registry) -> None:
@@ -48,11 +51,9 @@ async def _run_star_flow() -> None:
         await pilot.press("f3")
         assert await settle(pilot, lambda: isinstance(app.screen, FavoritesScreen))
         assert await settle(pilot, lambda: len(app.screen.items) == 1)
-        view = app.screen.query_one("#fav-list", ListView)
-        tag = view.children[0].query_one(".item-tag", Label).content
-        assert str(tag) == "存根", "跨源列表里标出处（独立源名列）"
-        score = view.children[0].query_one(".item-score", Label).content
-        assert "存根" not in str(score), "元信息列回到各源原生形态（无源名前缀）"
+        row = _fav_list(app).rows[0]
+        assert row.tag == "存根", "跨源列表里标出处（独立源名列）"
+        assert "存根" not in row.meta, "元信息列回到各源原生形态（无源名前缀）"
         assert app.sub_title == "收藏 1 条"
 
         # Enter 进详情 = 打开即已读：退回后收藏行圆点清、主屏同一行也同步清
@@ -120,10 +121,10 @@ async def _run_unregistered(monkeypatch) -> None:
         assert opened == ["https://gone.example/x1"], "无源可解析时 Enter 兜底开浏览器"
 
 
-def test_favorites_rows_use_shared_list_css(stub_registry) -> None:
-    """收藏屏行样式与主屏同源：DEFAULT_CSS 不跨屏——没吃到共享行样式时行会被
-    控件默认拉伸填满整屏（行高=列表高）、圆点列失去固定宽。同时钉住跨源
-    列对齐：源名列成列、元信息列成列（跨源混排不参差）。"""
+def test_favorites_rows_share_the_list_row_layout(stub_registry) -> None:
+    """收藏屏的行与主屏同一套版式（同一个列表控件）：短标题行高 1、圆点列固定两格、
+    行高之和就是内容高——行是算出来的不是挂出来的，不存在「被拉伸填满整屏」。
+    同时钉住跨源列对齐：源名列成列、标题列起头一致（跨源混排不参差）。"""
 
     async def flow() -> None:
         _REGISTRY[StubSourceTwo.source_id] = StubSourceTwo  # 跨源用例：第二个源（fixture 收尾整体还原）
@@ -138,16 +139,16 @@ def test_favorites_rows_use_shared_list_css(stub_registry) -> None:
             )
             await pilot.press("f3")
             assert await settle(pilot, lambda: len(app.screen.items) == 2)
-            rows = app.screen.query_one("#fav-list", ListView).children
-            assert rows[0].region.height == 1, "短标题行高 1：被拉伸 = 共享行样式没生效"
-            mark = rows[0].query_one(".item-mark", Label)
-            assert mark.region.width == 2 and rows[0].styles.padding.right == 1
-            # 跨源两行：源名列与元信息列的 x 坐标逐行一致（成列）
-            tags = [r.query_one(".item-tag", Label) for r in rows]
-            scores = [r.query_one(".item-score", Label) for r in rows]
-            assert tags[0].region.x == tags[1].region.x, "源名列成列"
-            assert scores[0].region.x == scores[1].region.x, "元信息列成列"
-            assert {str(t.content) for t in tags} == {"存根", "存根二"}, "源名列显示词汇表名"
+            view = _fav_list(app)
+            rows = view.rows
+            assert len(rows) == 2 and rows[0].height == 1, "短标题行高 1（按折行算，不是拉伸出来的）"
+            assert view.content_height == sum(r.height for r in rows), "内容高 = 各行行高之和"
+            assert row_line(view, 0)[:4] == " ● 存", "圆点占固定两格（左留一格边距）：其后才是源名列"
+            # 跨源两行：源名列与标题列的 x 坐标逐行一致（成列）
+            tag_x = {row_line(view, i).index(rows[i].tag) for i in range(2)}
+            title_x = {row_line(view, i).index(rows[i].title[0]) for i in range(2)}
+            assert len(tag_x) == 1 and len(title_x) == 1, "源名列成列，标题列起头一致"
+            assert {r.tag for r in rows} == {"存根", "存根二"}, "源名列显示词汇表名"
 
     asyncio.run(flow())
 
@@ -201,47 +202,29 @@ def _star_two() -> None:
     st.toggle_fav(FeedItem(source="stub", id="b", title="乙标题", url="https://example.com/b"))
 
 
-def test_favorites_pagination(monkeypatch, stub_registry) -> None:
-    """收藏列表分页（防冻结，与主列表 SliceFeedLoader 同一动机）：首屏只挂
-    PAGE 条、Ctrl+N 放量、放完 toast；列宽按全量算（追加行不重排）。"""
-    monkeypatch.setattr(FavoritesScreen, "PAGE", 2)  # 小页长：3 条收藏即覆盖全动线
-    asyncio.run(_run_fav_pagination())
+def test_favorites_list_shows_everything_at_once(stub_registry) -> None:
+    """收藏列表不再分页：行是数据不是部件，多少条都一次全量进列表——没有
+    「已显示 N（Ctrl+N 更多）」的中间态，Ctrl+N 在这一屏不再是键位。"""
+    asyncio.run(_run_fav_whole_list())
 
 
-async def _run_fav_pagination() -> None:
-    from feedscope.core.models import FeedItem
-
+async def _run_fav_whole_list() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
         assert await settle(pilot, lambda: len(app.main.items) == 3)
-        for i in range(3):  # 收藏 3 条（全量），页长 2 → 首屏 2 行
+        for i in range(60):  # 远超一屏：从前 ListView 挂 60 行要分页放量
             app.state.toggle_fav(FeedItem("stub", f"i{i}", f"标题{i}", f"https://e.com/{i}"))
         await pilot.press("f3")
         assert await settle(pilot, lambda: isinstance(app.screen, FavoritesScreen))
-        fav = app.screen
-        view = fav.query_one("#fav-list", ListView)
-        assert await settle(pilot, lambda: len(view.children) == 2), "只挂第一页"
-        assert app.sub_title == "收藏 3 条 · 已显示 2（Ctrl+N 更多）"
+        view = _fav_list(app)
+        assert len(view.rows) == 60 and view.content_height == 60, "60 条一次全量上屏"
+        assert app.sub_title == "收藏 60 条"
 
-        await pilot.press("ctrl+n")  # 放出最后 1 条
-        assert await settle(pilot, lambda: len(view.children) == 3)
-        assert app.sub_title == "收藏 3 条", "全部挂上后回到普通计数"
-
-        await pilot.press("ctrl+n")  # 再按：没有更多
-        assert last_notification(app) == "没有更多了"
-
-        # / 过滤后行集缩小：分页跟着行集走——重建把上限重置回页长（2 行），
-        # 再 Ctrl+N 放量到过滤后的总量（3 条全匹配）
-        from tests.support.tui import settle as _settle
-
-        await pilot.press("/")
-        await _settle(pilot, lambda: pilot.app.screen.query("#input-line"))
-        pilot.app.screen.query_one(Input).value = "标题"
-        await pilot.press("enter")
-        assert await _settle(
-            pilot, lambda: len(fav.query_one("#fav-list", ListView).children) == 2
-        ), "重建重置分页：先挂页长条"
-        await pilot.press("ctrl+n")
-        assert await _settle(
-            pilot, lambda: len(fav.query_one("#fav-list", ListView).children) == 3
-        )
+        # 光标在尾部时过滤：行集缩小，光标夹回新行集的末行
+        await pilot.press("end")
+        assert view.index == 59
+        await filter_by(pilot, "标题5")
+        # 收藏时间新→旧；「标题5」还命中 i5
+        assert [r.item.id for r in view.rows] == [f"i{i}" for i in range(59, 49, -1)] + ["i5"]
+        assert view.index == 10, "光标夹回过滤后行集的末行"
+        assert "11" in app.sub_title, app.sub_title

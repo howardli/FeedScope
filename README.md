@@ -34,7 +34,7 @@ Run `feedscope doctor` afterwards to self-check the environment. From-source ins
 - **Survives site churn** — X's rotating GraphQL queryIds are re-harvested automatically from the live deployment on failure; Reddit's client-version header self-heals on 403; `feedscope probe` pinpoints any breakage in one command
 - **Truly local** — read state, favorites and list caches live in plain local files; no account, no telemetry; `feedscope favorites export` takes your saved items anywhere (no lock-in)
 - **Reading state that sticks** — unread dots survive refreshes and restarts; restarts paint the cache instantly, and offline keeps lists (and RSS / Telegram bodies) readable
-- **Built to last** — 665 offline tests, mypy strict throughout, bilingual UI (中文 / English), IME-friendly non-printing keys; a new theme or a new language is one TOML file, auto-discovered
+- **Built to last** — 761 offline tests, mypy strict throughout, bilingual UI (中文 / English), IME-friendly non-printing keys; a new theme or a new language is one TOML file, auto-discovered
 
 ## Features
 
@@ -44,9 +44,15 @@ Run `feedscope doctor` afterwards to self-check the environment. From-source ins
 - RSS / Atom subscriptions: the "All" stream merges by publish time (cross-feed dedup; a dead feed never drags others down), feed-provided full text reads in-terminal, conditional requests keep refreshes polite to sources
 - Enable sources on demand: pick at first launch, `F2` anytime; site order = the order you tick
 
+**Lists**
+
+- Fills the terminal, loads as you scroll: the first screen is fetched until it fills the viewport (unless the feed has nothing more) and shown in one go (a cached list stays on screen until the fresh one is ready); after that the next batch arrives on its own once the viewport's bottom edge is within one screen of the loaded content — wheel, `PgDn` / `End` and cursor moves alike. `Ctrl+N` remains as the manual exit (retry after a failed load; "no more" at the end). Follow-up batches keep at least 1.5 s between requests, and a `429` is read as "slow down": loading pauses for the cooldown (the status line says so), a `Ctrl+N` pressed meanwhile is deferred rather than hammering the site, and loading resumes by itself when the cooldown ends
+- Constant-cost lists: a row is data, not a stack of widgets. Scrolling, `Home` / `End` / `PgUp` / `PgDn` (which move the cursor, instantly) and a list that keeps growing cost the same at 5,000 rows as at 5; the favorites and search screens list everything they have in one go, and the "all" feeds of RSS / Telegram come in whole instead of 100 items at a time
+
 **Reading**
 
-- Full in-terminal reading: feed → question → answers → comments, each layer loaded on demand
+- Full in-terminal reading: feed → question → answers → comments, each layer loaded on demand; floors and comments load as you scroll exactly like the list — the first screen is filled and the next batch arrives as you near the bottom, no `Ctrl+N` needed
+- Switching with `←` / `→` keeps the article you are reading on screen (dimmed) until the next one has arrived, then swaps in one frame — no blank screen while the request is in flight. `Home` / `End` / `PgUp` / `PgDn` scroll instantly, and after `End` the viewport keeps following the floors that load next, until you scroll yourself
 - Keyboard link following: `Ctrl+G` lists the links in what you are reading (`[image]`, `@mentions`, the original article…) — ↑↓ pick, Enter opens in the browser; no mouse needed
 - Local search: `F6` searches every cached list and your favorites as you type (titles for all sources, bodies for RSS / Telegram) — zero requests
 - Unread triage anywhere: `]` / `[` / `Ctrl+R` also work inside a detail (jump to the next unread article, mark the current one unread to revisit) and on the favorites list
@@ -140,9 +146,9 @@ feedscope
 | `Tab` / `Shift+Tab` | Switch site (afterwards the keyboard lands in the left sidebar to pick a feed; `Enter` returns to the list; if focus is already in the source bar, `Tab` keeps switching in place) |
 | `←` / `→` | Region moves: from the list `←` enters the sidebar (staying on the current feed) and `→` hits the right edge; from the sidebar `→` returns to the list and `←` goes to the source bar; in the source bar switches site in place; prev / next article in details; prev / next floor in reply layers |
 | `↑` / `↓` | Move selection / scroll body; `↑` on the first row of any region climbs to the top source bar |
-| `Home` / `End` / `PgUp` / `PgDn` | Scroll the list viewport (list pane only) |
+| `Home` / `End` / `PgUp` / `PgDn` | Move the list cursor, instantly: a page is one viewport (one row overlaps, so pages don't skip), `End` lands on the last row, and `Enter` opens the row you can see under the cursor (list pane only; in reading screens the same keys scroll instantly and `End` keeps following newly loaded floors) |
 | `Enter` | Open detail; inside a detail, open the discussion layer of the floor you are reading; return to the list from the sidebar / source bar |
-| `Ctrl+N` | Load more (list / floors / comments, each layer independently) |
+| `Ctrl+N` | Load more by hand (list / floors / comments, each layer independently). All three layers load by themselves — they fill the terminal and fetch the next batch as you near the bottom — so this is the manual exit: retry after a failed load, or hear "no more" (during a rate-limit cooldown the key is deferred to the end of the cooldown) |
 | `Ctrl+O` | Open current item in browser |
 | `Ctrl+Y` | Copy the current item's link (in details, copies the article you are reading; in reply layers, the floor-direct link) |
 | `Ctrl+G` | Open a link in the body: lists the links of what you are reading (`[image]`, `@mentions`, the original); ↑↓ select, Enter opens in the browser |
@@ -355,7 +361,7 @@ No login; data comes from each channel's public web preview (`t.me/s/<channel>`,
 - A post's parts arrive in Telegram's own order: forwarded posts start with a "Forwarded from …" line, posts that reply to another quote the replied message, then the text, the media and the link-preview card (site / title / summary)
 - Media become markers: one `[图片]` per photo linking to the original (albums included), a `[视频]` marker to the post page — several videos in one post collapse into `[视频 N]` (the page's own video URL carries a token, so it is not a stable link) — and `[文件]` / `[音频]` markers with the file's title
 - Polls render as the question plus its options (with percentages once there are results), then a line with the poll type and the number of voters, and end with a `[poll]` link to the post, where you can vote (`Ctrl+G` opens it)
-- Details read list-carried content (zero requests); `Ctrl+N` in a single-channel feed pages back through history via the `?before=` cursor; no comment layer (channel discussion groups aren't in the preview)
+- Details read list-carried content (zero requests); scrolling to the bottom of a single-channel feed pages back through history via the `?before=` cursor (`Ctrl+N` does the same by hand); no comment layer (channel discussion groups aren't in the preview)
 
 ## Roadmap
 

@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from textual.widgets import Label, ListView
+from textual.geometry import Region
+from textual.widgets import Label
 
 from feedscope.core import feed_cache
 from feedscope.core.errors import SourceError
@@ -21,7 +22,7 @@ from feedscope.ui.list_render import MARK_UNREAD
 from feedscope.ui.screens.detail import DetailScreen
 from feedscope.ui.screens.main import MainScreen
 from tests.support.stubs import StubSource
-from tests.support.tui import last_notification, settle
+from tests.support.tui import last_notification, main_list, row_marks, settle
 
 
 @pytest.fixture()
@@ -37,8 +38,7 @@ def stub_registry():
 
 def _marks(app: FeedScopeApp) -> list[str]:
     """主列表逐行的圆点内容（行序 = items 序；空串 = 已读）。"""
-    view = app.main.query_one("#feed", ListView)
-    return [str(row.query_one(".item-mark", Label).content) for row in view.children]
+    return row_marks(main_list(app))
 
 
 def test_first_run_marks_then_read_on_open(stub_registry) -> None:
@@ -69,7 +69,7 @@ async def _run_first_flow() -> None:
         await pilot.press("escape")
         assert await settle(pilot, lambda: isinstance(app.screen, MainScreen))
         assert _marks(app) == ["", MARK_UNREAD, ""], "←/→ 换篇的目标（i2）也计已读，i1 未动"
-        assert app.main.query_one("#feed", ListView).index == 2, "列表选中停在读过的那篇"
+        assert main_list(app).index == 2, "列表选中停在读过的那篇"
 
         # Ctrl+R：未读 → 已读 → 再标回未读（圆点回来，与刷新无关的持久态）
         await pilot.press("up")  # 光标上移到 i1（视频行）
@@ -81,7 +81,7 @@ async def _run_first_flow() -> None:
         assert last_notification(app) == "已标记未读"
 
 
-def test_second_run_remembers_state_and_marks_new_batch(stub_registry) -> None:
+def test_second_run_remembers_state_and_marks_new_batch(paged_registry) -> None:
     """重启（第二个 App 实例）：未读 ● 持久不降级，load_more 计数带「新」。"""
     asyncio.run(_run_second_flow())
 
@@ -89,7 +89,7 @@ def test_second_run_remembers_state_and_marks_new_batch(stub_registry) -> None:
 async def _run_second_flow() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
-        await _wait_items(pilot, app, 3)
+        await _wait_items(pilot, app, 40)
         await pilot.press("enter")  # 第一条标已读
         assert await settle(pilot, lambda: isinstance(app.screen, DetailScreen))
         await pilot.press("escape")
@@ -97,17 +97,17 @@ async def _run_second_flow() -> None:
 
     app2 = FeedScopeApp()  # 同一套 FEEDSCOPE_STATE / FEEDSCOPE_FEED_CACHE
     async with app2.run_test(size=(90, 36)) as pilot:
-        await _wait_items(pilot, app2, 3)
+        await _wait_items(pilot, app2, 40)
         # 重新抓取同一批条目：读过的空，未读的 ● 原样保持（不因「又抓了一次」
         # 降级——圆点只随打开消失），且没有首见、「新」计数为零
-        assert _marks(app2) == ["", MARK_UNREAD, MARK_UNREAD]
-        assert app2.sub_title == "3 条"
+        assert _marks(app2) == [""] + [MARK_UNREAD] * 39
+        assert app2.sub_title == "40 条"
 
         # Ctrl+N：增量批次是新面孔 → 状态行计数带「新」，新行同样是未读 ●
         await pilot.press("ctrl+n")
-        await _wait_items(pilot, app2, 5)
-        assert _marks(app2) == ["", MARK_UNREAD, MARK_UNREAD, MARK_UNREAD, MARK_UNREAD]
-        assert app2.sub_title == "5 条 · 2 新"
+        await _wait_items(pilot, app2, 42)
+        assert _marks(app2) == [""] + [MARK_UNREAD] * 41
+        assert app2.sub_title == "42 条 · 2 新"
 
 
 def test_offline_restart_paints_cache_and_keeps_it_on_failure(
@@ -151,19 +151,20 @@ def test_ctrl_r_footer_label_is_translated(stub_registry) -> None:
 
 def test_selected_row_mark_stays_visible(stub_registry) -> None:
     """选中行圆点不得被高亮底吃掉：高亮底=编辑器蓝=圆点本色，蓝叠蓝不可见——
-    高亮态圆点改走选中文字的同源变量（rgb 与行文字一致、与高亮底不同）。"""
+    高亮态圆点改走选中文字的同源变量（颜色与行文字一致、与高亮底不同）。"""
 
     async def flow() -> None:
         app = FeedScopeApp()
         async with app.run_test(size=(90, 36)) as pilot:
             await _wait_items(pilot, app, 3)
-            view = app.main.query_one("#feed", ListView)
-            sel = view.children[view.index or 0]
-            assert sel.has_class("-highlight"), "首行自动选中"
-            mark = sel.query_one(".item-mark", Label)
-            title = sel.query_one(".item-title", Label)
-            assert mark.styles.color.rgb == title.styles.color.rgb, "与选中行文字同色源"
-            assert mark.styles.color.rgb != sel.styles.background.rgb, "不再蓝叠蓝"
+            view = main_list(app)
+            assert view.index == 0, "首行自动选中"
+            line = view.render_lines(Region(0, 0, view.size.width, 1))[0]  # 画出来的首行
+            painted = [seg for seg in line if seg.text.strip()]
+            mark = next(seg for seg in painted if MARK_UNREAD in seg.text)
+            title = next(seg for seg in painted if view.rows[0].item.title[:6] in seg.text)
+            assert mark.style.color == title.style.color, "与选中行文字同色源"
+            assert mark.style.color != title.style.bgcolor, "不再蓝叠蓝"
 
     asyncio.run(flow())
 

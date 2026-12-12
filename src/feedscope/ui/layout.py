@@ -1,8 +1,8 @@
-"""布局度量：列表屏与详情屏共用的可用宽度计算、各列宽度与 resize 防抖间隔。
+"""布局度量：列表屏与详情屏共用的可用宽度计算、各列宽度、resize 防抖间隔与滚动加载判据。
 
 魔数与 CSS 的对应关系集中在这里——改 CSS 必须同步改这里，
 这是两屏唯一允许出现宽度算术的地方。本模块只算不画（不 import 任何控件）：
-把一条条目画成行部件是 ui/list_render.py 的事。
+把一条条目变成列表的一行（行数据与 Strip）是 ui/list_render.py 的事。
 """
 
 from __future__ import annotations
@@ -14,10 +14,11 @@ from feedscope.core.models import FeedItem
 from feedscope.core.source import Source
 from feedscope.core.text import display_width
 
-# 列表行的固定开销（不含元信息列）：滚动条(2) + ListItem padding 0 1(2)
-# + .item-title padding-left(1)；元信息列宽随批内容自适应（见 score_col_width），
-# 折行算术在 list_title_width 把两者合起来
-LIST_ROW_OVERHEAD = 5
+# 行里不随内容变的格子：行左右各留 1 列（ROW_SIDE_PAD）+ 标题列前 1 列间隙；
+# 圆点列单列在 MARK_COL_WIDTH，元信息 / 源名 / 时间三列随批内容自适应
+# （见 score_col_width 等）。列表控件按这些格子画行（list_render.row_strip）
+ROW_SIDE_PAD = 1
+TITLE_COL_GAP = 1
 
 # 元信息列（.item-score）宽度算术：列宽 = 批内最长文本 + SPARE 余量（逐行
 # inline 设置，CSS 不写死）。X 署名「名字 @handle」完整可读靠折行而不是加宽
@@ -29,7 +30,7 @@ META_COL_SPARE = 2
 META_COL_MAX = 18
 
 # 行首圆点列（.item-mark）：未读二态（● 未读 / 空 已读），固定 2 列、不折行；
-# 折行算术在 list_title_width 一并扣除，标题可用宽不含它
+# 折行算术在 title_col_width 一并扣除，标题可用宽不含它
 MARK_COL_WIDTH = 2
 
 # 相对时间列（.item-time）：fmt_relative 的最长文本（MM-DD / YY-MM）5 列
@@ -44,21 +45,28 @@ MD_OVERHEAD = 8
 # resize 防抖：拖拽改宽会连发 Resize，稳定后再整屏重排
 RESIZE_DEBOUNCE = 0.15  # 秒
 
+# 滚动加载的预取距离，单位是视口高：视口底边离已加载内容的底部不足这么多就取
+# 下一批。按屏而不按固定行数——键盘连按 ↓ 一秒能走二三十行，一次请求的往返里
+# 固定几行的缓冲在 24 行的小终端上撑不住；一屏对任何终端都够走完一次往返
+PREFETCH_SCREENS = 1
 
-def list_title_width(
-    container_width: int, meta_col_width: int, tag_width: int = 0, time_width: int = 0
+
+def title_col_width(
+    content_width: int, meta_col_width: int, tag_width: int = 0, time_width: int = 0
 ) -> int:
-    """列表标题列的折行可用宽；meta_col_width = 当前批的元信息列宽，
-    tag_width = 源名列宽（收藏屏跨源列表用，主列表为 0），
+    """列表内容区（已去掉滚动条与行留白）里标题列的折行宽；meta_col_width =
+    当前批的元信息列宽，tag_width = 源名列宽（收藏屏跨源列表用，主列表为 0），
     time_width = 相对时间列宽（批内有 published 才非 0）。
 
-    首布局前 region.width 为 0：按常规终端 80 先折一版（resize 自愈重排
-    会按真实宽重来，两屏同一策略——兜底收在这里，调用方不再各写各的）。"""
+    首布局前内容区宽为 0：按常规终端 80 先折一版（首布局后列表按真实宽重来
+    ——兜底收在这里，调用方不再各写各的）。没上屏的行也按它折（VirtualList.measure
+    估首屏攒批的高度），标题可用宽只有这一处算术。"""
     return max(
         10,
-        (container_width or 80)
-        - LIST_ROW_OVERHEAD
+        (content_width or 80)
+        - ROW_SIDE_PAD * 2
         - MARK_COL_WIDTH
+        - TITLE_COL_GAP
         - tag_width
         - time_width
         - meta_col_width,
@@ -68,6 +76,28 @@ def list_title_width(
 def md_body_width(container_width: int) -> int:
     """详情正文的折行可用宽。"""
     return max(20, container_width - MD_OVERHEAD)
+
+
+def needs_more(
+    *, content_height: int, view_height: int, scroll_y: float, prefetch: bool
+) -> bool:
+    """滚动容器要不要取下一批（滚动自动加载的几何判据，只有这一处；主列表、
+    详情屏的楼层、回答屏的评论共用，引擎在 ui/scroll_load.py）：
+
+    - 没铺满（已上屏的内容比视口矮）→ 要：首批上屏、追加、改高之后都续拉到
+      铺满，除非本来就没那么多
+    - prefetch（用户在往下走）且视口底边进了预取区——离已加载内容的底部不足
+      PREFETCH_SCREENS 屏 → 要：等真滚到底再取，一次请求的往返里内容就停住
+      不动了。铺不满的容器滚不动，对它恒为真，所以没并进上一条
+
+    content_height 是已上屏内容的高度——阅读屏是子部件的外高之和，主列表是各行行高
+    之和（ui/virtual_list.VirtualList.content_height）——不能拿 Textual 的
+    virtual_size.height 顶替：后者最小等于容器尺寸，内容再少也判不出「没铺满」。"""
+    if content_height < view_height:
+        return True
+    return prefetch and (
+        content_height - scroll_y - view_height <= PREFETCH_SCREENS * view_height
+    )
 
 
 def meta_col_text(source: Source, it: FeedItem) -> str:

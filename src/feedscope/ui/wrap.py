@@ -97,8 +97,13 @@ def _wrap_units(units: list[tuple[str, str]], width: int) -> list[str]:
 
 
 def wrap_display(text: str, width: int) -> list[str]:
-    """纯文本按显示宽度折行；避头尾禁则用挪字法处理。"""
+    """纯文本按显示宽度折行；避头尾禁则用挪字法处理。
+
+    放得下就不装箱：列表改宽是整表重折（见 list_render.layout_row），行多的
+    时候全走这一条，省下的就是每一行的装箱开销。"""
     if width <= 0 or not text:
+        return [text]
+    if display_width(text) <= width:
         return [text]
     return _wrap_units(_split_units(text, text, True), width)
 

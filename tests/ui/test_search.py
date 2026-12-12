@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 
-from textual.widgets import Input, ListView
+from textual.widgets import Input
 
 from feedscope.core import feed_cache, search
 from feedscope.core.models import FeedItem
@@ -17,7 +17,8 @@ from feedscope.core.registry import _REGISTRY
 from feedscope.ui.app import FeedScopeApp
 from feedscope.ui.screens.detail import DetailScreen
 from feedscope.ui.screens.search import SearchScreen
-from tests.support.tui import last_notification, settle
+from feedscope.ui.virtual_list import VirtualList
+from tests.support.tui import last_notification, row_marks, settle
 
 
 def _item(source: str, i: int, title: str, published: float | None = None, **extra) -> FeedItem:
@@ -124,7 +125,7 @@ async def _search_flow() -> None:
         assert await settle(pilot, lambda: len(app.main.items) == 4)
 
         screen = await _open_search(pilot, app)
-        view = screen.query_one("#search-list", ListView)
+        view = screen.query_one("#search-list", VirtualList)
         empty = screen.query_one("#search-empty")
         assert "输入即搜" in str(empty.visual) and app.sub_title == "0 条结果"
 
@@ -133,7 +134,7 @@ async def _search_flow() -> None:
             ("ka", "i100"),
             ("kb", "i101"),
         ], "标题命中：新的在前"
-        assert len(view.children) == 2 and app.sub_title == "2 条结果"
+        assert len(view.rows) == 2 and app.sub_title == "2 条结果"
         assert app.state.is_read("ka", "i100") is False, "搜索不动已读态"
 
         await _clear(pilot, 4)
@@ -152,15 +153,15 @@ async def _search_flow() -> None:
         screen = await _open_search(pilot, app)
         await _type(pilot, "rust")
         await pilot.press("down")
-        assert await settle(pilot, lambda: screen.query_one("#search-list", ListView).has_focus)
+        assert await settle(pilot, lambda: screen.query_one("#search-list", VirtualList).has_focus)
         await pilot.press("down")  # 第二条：乙源
         await pilot.press("enter")
         assert await settle(pilot, lambda: isinstance(app.screen, DetailScreen) and app.screen.loader)
         assert (app.screen.source.source_id, app.screen.loader.doc.title) == ("kb", "kb:i101")
 
 
-def test_search_pages_results_and_steps_through_them_in_detail() -> None:
-    """命中很多时分页挂载（Ctrl+N 放量）；详情屏 ←/→ 在结果之间换篇，每篇用自己的源。"""
+def test_search_lists_every_hit_and_steps_through_them_in_detail() -> None:
+    """命中很多也一次全量上屏（不分页）；详情屏 ←/→ 在结果之间换篇，每篇用自己的源。"""
     from tests.support.stubs import SourceB
 
     # 序号从 10 起：主屏刷新 kb 的 main 流会覆盖同名缓存，它的条目占了 i0 / i1
@@ -169,30 +170,29 @@ def test_search_pages_results_and_steps_through_them_in_detail() -> None:
     _REGISTRY.clear()
     _REGISTRY[SourceB.source_id] = SourceB
     try:
-        asyncio.run(_paging_flow())
+        asyncio.run(_whole_list_flow())
     finally:
         _REGISTRY.clear()
         _REGISTRY.update(saved)
 
 
-async def _paging_flow() -> None:
+async def _whole_list_flow() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(110, 30)) as pilot:
         assert await settle(pilot, lambda: len(app.main.items) == 2)
         screen = await _open_search(pilot, app)
-        view = screen.query_one("#search-list", ListView)
+        view = screen.query_one("#search-list", VirtualList)
         await _type(pilot, "hit")
         assert len(screen._results) == 130
-        assert await settle(pilot, lambda: len(view.children) == 100)
-        assert app.sub_title == "130 条结果（显示 100）"
-        await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(view.children) == 130)
+        assert len(view.rows) == 130, "130 条命中全部进列表（从前只挂 100 条，Ctrl+N 放量）"
         assert app.sub_title == "130 条结果"
-        await pilot.press("ctrl+n")
-        await pilot.pause()
-        assert "没有更多" in last_notification(app)
 
-        await pilot.press("down")  # 进结果列表（停在第一条：最新的 i129）
+        await pilot.press("down")  # 进结果列表（停在第一条：最新的 i139）
+        await pilot.press("end")  # End 直接落到末条：翻页键在列表里是移光标
+        assert view.index == 129 and view.current is not None
+        assert view.current.id == "i10", "末条 = 最旧的命中"
+        await pilot.press("home")  # 回首条
+        assert view.index == 0
         await pilot.press("enter")
         assert await settle(pilot, lambda: isinstance(app.screen, DetailScreen) and app.screen.loader)
         assert app.screen.loader.doc.title == "kb:i139"
@@ -204,4 +204,4 @@ async def _paging_flow() -> None:
         assert last_notification(app) == "链接已复制"
         await pilot.press("escape")
         assert await settle(pilot, lambda: isinstance(app.screen, SearchScreen))
-        assert await settle(pilot, lambda: screen._row_mark(screen._results[0]) == ""), "读过的那条退回后圆点清"
+        assert await settle(pilot, lambda: row_marks(view)[0] == ""), "读过的那条退回后圆点清"

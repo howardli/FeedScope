@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 
 from textual.containers import VerticalScroll
-from textual.widgets import ListItem, Markdown, SelectionList, Static
+from textual.widgets import Markdown, SelectionList, Static
 
 import feedscope.sources  # noqa: F401  先触发真实源注册
 from feedscope.core.errors import SourceError
@@ -33,7 +33,7 @@ from tests.support.stubs import (
     StubSource,
     stub_item,
 )
-from tests.support.tui import last_notification, settle
+from tests.support.tui import last_notification, main_list, settle
 
 
 def test_meta_col_text_unified_rule() -> None:
@@ -68,17 +68,15 @@ async def _run_flow(opened: list[str]) -> None:
     app = FeedScopeApp()
     assert app.theme == "editor-dark", "克制的编辑器风主题已启用（ui/themes/editor-dark.toml）"
     async with app.run_test(size=(90, 36)) as pilot:
-        assert await settle(pilot, lambda: len(app.main.items) == 3), "列表加载"
+        assert await settle(pilot, lambda: len(app.main.items) == 40), "列表加载"
 
-        rows = app.query(ListItem)
-        assert rows.nodes[0].outer_size.height > 1, "长标题折行（行高 > 1）"
+        view = main_list(app)
+        assert view.rows[0].height > 1, "长标题折行（行高 > 1）"
 
-        video_meta = str(rows.nodes[1].query_one(".item-score").content)
-        assert "视频" in video_meta and "up主" in video_meta, (
-            f"类型标签与作者并列（video -> [视频] up主），实际 {video_meta.strip()}"
+        assert "视频" in view.rows[1].meta and "up主" in view.rows[1].meta, (
+            f"类型标签与作者并列（video -> [视频] up主），实际 {view.rows[1].meta}"
         )
-        hot_meta = str(rows.nodes[2].query_one(".item-score").content)
-        assert "42热度" in hot_meta, f"元信息列（热度文本），实际 {hot_meta.strip()}"
+        assert "42热度" in view.rows[2].meta, f"元信息列（热度文本），实际 {view.rows[2].meta}"
 
         await pilot.press("down")
         assert app.query_one("#feed").index == 1, "↓ 下移"
@@ -86,18 +84,18 @@ async def _run_flow(opened: list[str]) -> None:
         assert app.query_one("#feed").index == 0, "↑ 上移"
 
         await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(app.main.items) == 5), "Ctrl+N 加载更多（列表）"
+        assert await settle(pilot, lambda: len(app.main.items) == 42), "Ctrl+N 加载更多（列表）"
 
         await pilot.press("ctrl+n")
         assert await settle(
             pilot,
-            lambda: "没有更多了" in app.sub_title and len(app.main.items) == 5,
+            lambda: "没有更多了" in app.sub_title and len(app.main.items) == 42,
         ), "Ctrl+N 到头：状态行常驻提示（不只瞬时 toast）"
 
         await pilot.resize_terminal(120, 40)
         await asyncio.sleep(0.4)  # 列表 resize 已防抖（与详情屏一致），等稳定重排
         await pilot.pause()
-        assert len(app.query(ListItem)) == 5, "列表 resize 重排（条目不丢）"
+        assert len(view.rows) == 42, "列表 resize 重排（条目不丢）"
 
         # topic 进详情
         await pilot.press("enter")
@@ -135,25 +133,29 @@ async def _run_flow(opened: list[str]) -> None:
         ), "已在首篇：反馈而非静默"
         assert detail.item.id == "i0", "边界处不换篇"
 
-        # 读到末尾再按 Ctrl+N：视口应停在原阅读断点（新楼层从底部接上），不整屏跳走
+        # 首批铺满了视口：正文自己不补货（滚动加载只认「没铺满」和「滚进预取区」）
         body = detail.query_one("#detail-body", VerticalScroll)
+        assert body.max_scroll_y > 0, "首批溢出视口（可滚）"
+        assert len(detail.loader.doc.answers) == 3, "内容铺满了视口：不预取"
+
+        # 滚到末尾 = 滚进预取区：自动取下一批（不用 Ctrl+N），新楼层从底部接上——
+        # 视口停在原阅读断点（首批的末尾），不整屏跳走
+        scroll_before = body.max_scroll_y
         body.scroll_end(animate=False)
         assert await settle(
-            pilot, lambda: body.max_scroll_y > 0 and body.scroll_y >= body.max_scroll_y - 0.5
-        ), "读到末尾（首批溢出视口，scroll_y > 0）"
-        scroll_before = body.scroll_y
+            pilot, lambda: len(detail.loader.doc.answers) == 5
+        ), "滚到末尾自动加载更多回答"
+        assert await settle(pilot, lambda: body.max_scroll_y > scroll_before), "新批次确实加长了内容"
+        assert body.scroll_y == scroll_before, "自动加载后视口停在原阅读断点（不整屏滚动）"
 
-        await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(detail.loader.doc.answers) == 5), "Ctrl+N 加载更多回答"
-        assert body.scroll_y == scroll_before, "Ctrl+N 后视口停在原阅读断点（不整屏滚动）"
-        assert body.max_scroll_y > scroll_before, "新批次确实加长了内容（断言有意义）"
-
-        await pilot.press("ctrl+n")
+        # 最后一批取尽即到头：尾行换 EOF 标记；再按 Ctrl+N 有反馈（不静默）
         assert await settle(pilot, lambda: detail._exhausted), "到头判死"
+        assert await settle(pilot, lambda: len(detail.query(".tail-eof")) == 1), "到头挂 EOF 标记"
+        assert not detail.query(".tail-hint"), "到头不再预告加载"
         await pilot.press("ctrl+n")
         assert await settle(
             pilot, lambda: "没有更多回答" in last_notification(app)
-        ), "到头后再按 Ctrl+N 有反馈（不静默）"
+        ), "到头后按 Ctrl+N 有反馈（不静默）"
 
         before = len(detail.query(Markdown))
         await pilot.resize_terminal(130, 40)
@@ -183,7 +185,7 @@ def _nav_active(app, idx: int) -> bool:
     return len(hits) == 1 and hits.first().has_class("feed-nav-active")
 
 
-def test_tui_full_flow(stub_registry, opened) -> None:
+def test_tui_full_flow(paged_registry, opened) -> None:
     asyncio.run(_run_flow(opened))
 
 
@@ -218,9 +220,10 @@ async def _run_failure_flow() -> None:
         await pilot.press("enter")
         assert await settle(
             pilot,
-            lambda: "失败源 详情打开失败" in str(app.screen.query_one("#detail-loading").content),
+            lambda: "失败源 详情打开失败" in str(app.screen.query_one(".read-status", Static).content),
         ), "详情失败屏内提示"
-        assert "重试" in str(app.screen.query_one("#detail-loading").content), "失败行预告 Ctrl+N 重试"
+        status = str(app.screen.query_one(".read-status", Static).content)
+        assert "重试" in status, "失败行预告 Ctrl+N 重试"
         assert app.sub_title == "加载失败", "失败态常驻状态行"
 
         # Ctrl+N 原地重试：动线不断（不退出详情屏重进）
@@ -554,22 +557,27 @@ async def _run_answer_layer_flow(opened: list[str]) -> None:
         answer = app.screen
         assert answer.index == 0, "顶部 Enter 进第一个回答"
         assert await settle(pilot, lambda: answer.loader is not None), "评论此刻才请求（按需）"
-        assert "作者0 的回答" in str(answer.query_one("#answer-title").content), "正文标题来自已加载 doc"
+        assert "作者0 的回答" in str(answer.query_one(".read-title", Static).content), "正文标题来自已加载 doc"
         assert await settle(pilot, lambda: len(answer.query(".floor-head")) >= 3), "评论楼层（含子回复）上屏"
         assert any(
             "楼中楼" in str(w.content) for w in answer.query(".floor-head")
         ), "子回复渲染"
 
-        # Ctrl+N 翻页评论；再到头
+        # 评论短：首批 2 条上屏后离底不到一屏（视口底边在预取区里），不用按键就自动
+        # 补到头——尾行直接是 EOF 标记；再按 Ctrl+N 只给一声「没有更多」
+        assert await settle(pilot, lambda: answer._exhausted), "评论自动加载到头"
+        assert len(answer.loader.comments) == 3, "剩下的评论自动取来了"
+        assert len(answer.query(".tail-eof")) == 1, "到头挂 EOF 标记"
+        assert not answer.query(".tail-hint"), "到头不再预告加载"
         await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(answer.loader.comments) == 3), "Ctrl+N 加载更多评论"
-        await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: answer._exhausted), "评论到头"
+        assert await settle(
+            pilot, lambda: "没有更多评论" in last_notification(app)
+        ), "到头后按 Ctrl+N 有反馈（不静默）"
 
         # [/] 换回答：换到下一条，评论重新按需请求
         await pilot.press("right")
         assert await settle(pilot, lambda: answer.index == 1 and answer.loader is not None), "] 换回答并重开评论"
-        assert "作者1 的回答" in str(answer.query_one("#answer-title").content)
+        assert "作者1 的回答" in str(answer.query_one(".read-title", Static).content)
 
         # Ctrl+O 打开该回答直达链接
         await pilot.press("ctrl+o")
@@ -673,17 +681,17 @@ async def _run_ime_safe_flow(opened: list[str]) -> None:
 
     顺带验证：字母/数字旧键位确已废弃（按了不动），以及中文落地指路——
     应用无法探测输入法状态，上屏字符是唯一可靠信号（本应用没有文本输入框，
-    中文必是误输入）。
-    """
+        中文必是误输入）。
+        """
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
-        assert await settle(pilot, lambda: len(app.main.items) == 3)
+        assert await settle(pilot, lambda: len(app.main.items) == 40)
 
         # 空间移动 + 边栏切流：列表 ← 进边栏（停当前流不换流），边栏 ↓ 切流、
         # 到尾给反馈不静默，Enter 回列表（详情屏的 ←/→ 换篇是屏级绑定另测）
         await pilot.press("left")
         await pilot.pause()
-        assert app.main._pane == "sidebar" and app.main.feed_idx == 0 and len(app.main.items) == 3, "列表 ← 进边栏停当前流"
+        assert app.main._pane == "sidebar" and app.main.feed_idx == 0 and len(app.main.items) == 40, "列表 ← 进边栏停当前流"
         await pilot.press("down")
         assert await settle(
             pilot,
@@ -701,16 +709,16 @@ async def _run_ime_safe_flow(opened: list[str]) -> None:
         await pilot.press("r")
         await pilot.press("1")
         await pilot.pause()
-        assert len(app.main.items) == 3 and app.main.feed_idx == 0, "n/r/1 均已废弃（无副作用）"
+        assert len(app.main.items) == 40 and app.main.feed_idx == 0, "n/r/1 均已废弃（无副作用）"
         await pilot.press("j")
         await pilot.pause()
         assert app.query_one("#feed").index == 0, "j 已废弃（选中不动，移动走 ↑/↓）"
 
         # Ctrl+N 加载更多；F5 刷新回首批
         await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(app.main.items) == 5), "Ctrl+N 加载更多"
+        assert await settle(pilot, lambda: len(app.main.items) == 42), "Ctrl+N 加载更多"
         await pilot.press("f5")
-        assert await settle(pilot, lambda: len(app.main.items) == 3), "F5 刷新回首批"
+        assert await settle(pilot, lambda: len(app.main.items) == 40), "F5 刷新回首批"
 
         # Ctrl+O 浏览器打开当前选中条目
         await pilot.press("ctrl+o")
@@ -742,11 +750,16 @@ async def _run_ime_safe_flow(opened: list[str]) -> None:
         answer = app.screen
         assert isinstance(answer, AnswerScreen)
         assert await settle(pilot, lambda: answer.loader is not None)
+        # 评论层短：进屏自动补到头；此时 Ctrl+N 是屏级的手动出口（到头反馈），
+        # 不走 App 的列表路径
+        assert await settle(pilot, lambda: len(answer.loader.comments) == 3), "评论层自动加载到头"
         await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(answer.loader.comments) == 3), "评论层 Ctrl+N"
+        assert await settle(
+            pilot, lambda: "没有更多评论" in last_notification(app)
+        ), "评论屏 Ctrl+N 在屏级（到头反馈）"
 
 
-def test_ime_safe_keys(stub_registry, opened) -> None:
+def test_ime_safe_keys(paged_registry, opened) -> None:
     asyncio.run(_run_ime_safe_flow(opened))
 
 
@@ -755,7 +768,7 @@ async def _run_focus_free_flow() -> None:
     控件级绑定，焦点落位竞态时整个失灵）。"""
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
-        assert await settle(pilot, lambda: len(app.main.items) == 3)
+        assert await settle(pilot, lambda: len(app.main.items) == 40)
 
         app.set_focus(None)  # 模拟焦点丢失/未落位
         assert app.focused is None
@@ -764,12 +777,12 @@ async def _run_focus_free_flow() -> None:
             "焦点不在列表上 → ← 仍进边栏（停当前流）"
         )
         await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(app.main.items) == 5), "焦点不在列表上 → Ctrl+N 仍生效"
+        assert await settle(pilot, lambda: len(app.main.items) == 42), "焦点不在列表上 → Ctrl+N 仍生效"
         await pilot.press("enter")
-        assert await settle(pilot, lambda: app.main._pane == "list" and len(app.main.items) == 5), "Enter 回列表"
+        assert await settle(pilot, lambda: app.main._pane == "list" and len(app.main.items) == 42), "Enter 回列表"
 
 
-def test_keys_focus_free(stub_registry) -> None:
+def test_keys_focus_free(paged_registry) -> None:
     asyncio.run(_run_focus_free_flow())
 
 
@@ -978,7 +991,15 @@ async def _run_prelayout_render_recovery_flow() -> None:
         assert await settle(
             pilot, lambda: screen._rendered_width == 100
         ), "预布局渲染后的首个 Resize 要自愈重排（不等用户手动改窗口）"
-        assert len(screen.query(".floor-head")) == 3, "重排后楼层完整"
+        # 重排收尾会按新几何看要不要补货（改宽后折行变少，视口底边进了预取区）：
+        # 楼层可能多了一批——「完整」的判据是屏上楼层数 = loader 已加载的楼层数，
+        # 不多不少（重排与自动加载撞不上，见 _rerender_begin）
+        assert await settle(
+            pilot,
+            lambda: not screen.fill.busy
+            and len(screen.query(".floor-head")) == len(screen.loader.doc.answers),
+        ), f"重排后楼层完整，屏上 {len(screen.query('.floor-head'))} / 已加载 {len(screen.loader.doc.answers)}"
+        assert len(screen.loader.doc.answers) > 3, "改宽后视口底边进了预取区：自动补了一批"
 
 
 async def _run_detail_initially_done_flow(monkeypatch) -> None:
@@ -1053,12 +1074,10 @@ def test_detail_step_boundary_feedback(stub_registry) -> None:
 
 
 async def _run_step_boundary() -> None:
-    from textual.widgets import ListView
-
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
         assert await settle(pilot, lambda: len(app.main.items) == 3)
-        view = app.query_one("#feed", ListView)
+        view = main_list(app)
         view.index = 2  # 直接停在最后一行（全部可进详情）
         await pilot.press("enter")
         detail = app.screen

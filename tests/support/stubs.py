@@ -10,6 +10,7 @@ from typing import ClassVar
 
 from feedscope.core.errors import SourceError
 from feedscope.core.loaders import (
+    CommentLoader,
     DetailLoader,
     FeedLoader,
     StaticDetailLoader,
@@ -50,6 +51,102 @@ class StubFeedLoader(FeedLoader):
         new, self._more = self._more, []
         self.items.extend(new)
         return new
+
+    async def close(self) -> None:
+        pass
+
+
+class PagedFeedLoader(FeedLoader):
+    """逐批翻页的 loader：batches 一批批给完才算到头（HN / X 这类真翻页源的形态）。
+
+    loads 记 load_more 被调过几次：断言「没有多发请求」「停手后不再重试」用。
+    """
+
+    def __init__(self, first: list[FeedItem], *batches: list[FeedItem]) -> None:
+        self.items = list(first)
+        self._batches = [list(batch) for batch in batches]
+        self.loads = 0
+
+    @property
+    def done(self) -> bool:
+        return not self._batches
+
+    async def load_more(self) -> list[FeedItem]:
+        self.loads += 1
+        if not self._batches:
+            return []
+        batch = self._batches.pop(0)
+        self.items.extend(batch)
+        return batch
+
+    async def close(self) -> None:
+        pass
+
+
+def short_answer(i: int) -> Answer:
+    """一行正文的短楼层：详情屏首批铺不满视口的夹具。"""
+    return Answer(f"短答{i}", "", f"短回答 {i}。")
+
+
+def short_comment(i: int) -> Comment:
+    """一行正文的短评论（同 short_answer）。"""
+    return Comment(f"短评{i}", "", f"短评论 {i}。")
+
+
+class PagedDetailLoader(DetailLoader):
+    """逐批翻页的详情 loader（PagedFeedLoader 的楼层版）：首批之外每批给一批
+    短楼层，给完才算到头；comments 是回答屏评论层的同形批次。loads 记
+    load_more 被调过几次。"""
+
+    def __init__(
+        self,
+        first: list[Answer],
+        *batches: list[Answer],
+        comments: list[list[Comment]] | None = None,
+    ) -> None:
+        self.doc = DetailDoc(title="分页问题标题", answers=list(first))
+        self._batches = [list(batch) for batch in batches]
+        self._comments = comments if comments is not None else [[short_comment(0), short_comment(1)]]
+        self.loads = 0
+
+    @property
+    def done(self) -> bool:
+        return not self._batches
+
+    async def load_more(self) -> list[Answer]:
+        self.loads += 1
+        if not self._batches:
+            return []
+        batch = self._batches.pop(0)
+        self.doc.answers.extend(batch)
+        return batch
+
+    async def open_comments(self, index: int) -> PagedCommentsLoader:
+        return PagedCommentsLoader(*self._comments)
+
+    async def close(self) -> None:
+        pass
+
+
+class PagedCommentsLoader(CommentLoader):
+    """评论层版（同 PagedDetailLoader）。"""
+
+    def __init__(self, first: list[Comment], *batches: list[Comment]) -> None:
+        self.comments = list(first)
+        self._batches = [list(batch) for batch in batches]
+        self.loads = 0
+
+    @property
+    def done(self) -> bool:
+        return not self._batches
+
+    async def load_more(self) -> list[Comment]:
+        self.loads += 1
+        if not self._batches:
+            return []
+        batch = self._batches.pop(0)
+        self.comments.extend(batch)
+        return batch
 
     async def close(self) -> None:
         pass
@@ -136,9 +233,18 @@ class StubDetailLoader(DetailLoader):
         pass
 
 
+def stub_first_batch() -> list[FeedItem]:
+    """基础桩的首批三条：类型各异——topic 进详情、video 跳浏览器、无类型放热度。"""
+    return [stub_item(0, "topic", "3回复"), stub_item(1, "video", "up主"), stub_item(2, "", "42热度")]
+
+
 class StubSource(Source):
     """注册由 stub_registry fixture 手动完成：模块级 @register 会把测试源泄漏进
-    全局注册表，污染其他测试模块。"""
+    全局注册表，污染其他测试模块。
+
+    一页到头的小流（知乎热榜 / V2EX 形态）：首批之后没有更多，所以主屏启动时
+    不会自动补货，条数稳定在 3——与补货无关的用例靠它等「列表加载完」。要翻页
+    （Ctrl+N、滚动预取）的用例用 StubSourcePaged。"""
     source_id = "stub"
     label = "存根"
     supports_detail = True
@@ -149,15 +255,64 @@ class StubSource(Source):
     detail_kinds: ClassVar[frozenset[str]] = frozenset({"", "topic"})
 
     async def fetch_feed(self, name: str) -> list[FeedItem]:
-        return [stub_item(0, "topic", "3回复"), stub_item(1, "video", "up主"), stub_item(2, "", "42热度")]
+        return stub_first_batch()
 
     async def open_feed(self, name: str) -> FeedLoader:
-        items = await self.fetch_feed(name)
-        more = [stub_item(10 + i, "topic", "5回复") for i in range(2)]
-        return StubFeedLoader(items, more)
+        return StaticFeedLoader(await self.fetch_feed(name))
 
     async def open_detail(self, item: FeedItem) -> DetailLoader:
         return StubDetailLoader()
+
+
+class StubSourcePaged(StubSource):
+    """分页桩：首批 PAGE 条（含基础桩那三条，其后是可进详情的 topic 行），之后
+    每次加载更多给一批 PAGE_MORE 条，给完到头。
+
+    默认 40 条：行高 2，共 80 行，36 行终端的列表视口是 33 行——首批就铺满，而且
+    离底部还有 47 行（超过一屏的预取距离），光标移动、从详情屏返回都不会触发
+    预取，后面的批次留给 Ctrl+N / 真滚到底部附近去取。"""
+
+    PAGE: ClassVar[int] = 40
+    PAGE_MORE: ClassVar[int] = 2
+
+    @classmethod
+    def _page(cls, start: int, n: int) -> list[FeedItem]:
+        return [stub_item(start + i, "topic", f"{start + i}回复") for i in range(n)]
+
+    async def open_feed(self, name: str) -> FeedLoader:
+        first = stub_first_batch() + self._page(3, self.PAGE - 3)
+        return PagedFeedLoader(first, self._page(self.PAGE, self.PAGE_MORE))
+
+
+class StubSourceShort(StubSource):
+    """短楼层 / 短评论的分页桩：驱动阅读屏的滚动加载（首批没铺满就续拉、滚近
+    底部预取）。列表一页到头（同基础桩）；详情首批 ANSWER_BATCH 条一行正文的
+    回答，之后 ANSWER_MORE 批、每批 ANSWER_BATCH 条，给完到头；评论层同形
+    （COMMENT_BATCH / COMMENT_MORE）。用例按需 monkeypatch open_detail / 类属性
+    换批次形态。"""
+
+    source_id = "stub_short"
+    label = "短桩"
+    ANSWER_BATCH: ClassVar[int] = 3
+    ANSWER_MORE: ClassVar[int] = 4
+    COMMENT_BATCH: ClassVar[int] = 2
+    COMMENT_MORE: ClassVar[int] = 4
+
+    @classmethod
+    def _batches(cls, start: int, size: int, n: int, make) -> list[list]:
+        """n 批、每批 size 条：[[start..], [start+size..], ...]。"""
+        return [[make(start + size * b + i) for i in range(size)] for b in range(n)]
+
+    @classmethod
+    def answer_batches(cls) -> list[list[Answer]]:
+        return cls._batches(0, cls.ANSWER_BATCH, 1 + cls.ANSWER_MORE, short_answer)
+
+    @classmethod
+    def comment_batches(cls) -> list[list[Comment]]:
+        return cls._batches(0, cls.COMMENT_BATCH, 1 + cls.COMMENT_MORE, short_comment)
+
+    async def open_detail(self, item: FeedItem) -> DetailLoader:
+        return PagedDetailLoader(*self.answer_batches(), comments=self.comment_batches())
 
 
 class StubSourceTwo(StubSource):

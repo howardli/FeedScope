@@ -3,8 +3,8 @@
 remove_children / clear 的删除是异步落地，两个重建交错挂载会撞重复行
 （DuplicateIds / 同一行挂两遍——真机快操作可复现）；exclusive 取消也能
 防并发，但被取代的协程从未启动会留 never-awaited 警告——busy/dirty +
-重跑循环两全。主屏边栏刷新与收藏屏整屏重建共用（原先两处同形实现收敛
-于此）。
+重跑循环两全。主屏的站点 tab 条与信息流边栏各归一个调度器：所有入口
+（切站切流、抓取后、启用集变化）都只经它排程，重建因此永不交错。
 """
 
 from __future__ import annotations

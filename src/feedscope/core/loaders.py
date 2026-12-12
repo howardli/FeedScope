@@ -32,6 +32,11 @@ class FeedLoader(ABC):
 
     items: list[FeedItem]
 
+    # 翻页发不发请求：Static* / Slice* 的翻页是内存切片（True），连拉多少批都不碰
+    # 网络。UI 的滚动加载据此决定相邻两批要不要留间隔（ui/scroll_load：发请求的
+    # 才节流）
+    in_memory: ClassVar[bool] = False
+
     @property
     @abstractmethod
     def done(self) -> bool:
@@ -50,6 +55,8 @@ class FeedLoader(ABC):
 
 class StaticFeedLoader(FeedLoader):
     """一次性加载器的默认实现：没有更多。"""
+
+    in_memory = True
 
     def __init__(self, items: list[FeedItem]) -> None:
         self.items = items
@@ -106,6 +113,11 @@ class DetailLoader(ABC):
 
     doc: DetailDoc
 
+    # 翻页发不发请求：Static* / Slice* 的翻页是内存切片（True），连拉多少批都不碰
+    # 网络。UI 的滚动加载据此决定相邻两批要不要留间隔（ui/scroll_load：发请求的
+    # 才节流）
+    in_memory: ClassVar[bool] = False
+
     @property
     @abstractmethod
     def done(self) -> bool:
@@ -139,6 +151,11 @@ class CommentLoader(ABC):
 
     comments: list[Comment]
 
+    # 翻页发不发请求：Static* / Slice* 的翻页是内存切片（True），连拉多少批都不碰
+    # 网络。UI 的滚动加载据此决定相邻两批要不要留间隔（ui/scroll_load：发请求的
+    # 才节流）
+    in_memory: ClassVar[bool] = False
+
     @property
     @abstractmethod
     def done(self) -> bool:
@@ -152,40 +169,14 @@ class CommentLoader(ABC):
         """释放资源，幂等，出错自己吞（默认 no-op，语义同 FeedLoader.close）。"""
 
 
-class SliceFeedLoader(FeedLoader):
-    """整批条目已在内存的信息流加载器：翻页是本地切片，零额外请求。
-
-    「一次拉全」的流（RSS 聚合「全部」/ 单订阅）共用：数据全量在内存，
-    但首屏只上屏 feed_page 条、Ctrl+N 增量补——Textual 的 ListView 没有
-    虚拟化，几百行一次性挂载/改宽重排会冻结秒级，切片把它压到常数。
-    与 SliceCommentsLoader / SliceDetailLoader 同形（「items = 已加载
-    全部」的不变量由本类保证）。
-    """
-
-    feed_page: ClassVar[int] = 100  # 首批与每次 Ctrl+N 的条数（约三屏）
-
-    def __init__(self, items: Sequence[FeedItem]) -> None:
-        self.items = list(items[: self.feed_page])
-        self._rest = list(items[self.feed_page :])
-
-    @property
-    def done(self) -> bool:
-        return not self._rest
-
-    async def load_more(self) -> list[FeedItem]:
-        if self.done:
-            return []
-        batch, self._rest = self._rest[: self.feed_page], self._rest[self.feed_page :]
-        self.items.extend(batch)  # 「items = 已加载全部」不变量
-        return batch
-
-
 class StaticDetailLoader(DetailLoader):
     """一次性到头的详情加载器：doc 即全部内容，无楼层可翻、无资源可释。
 
     正文已随列表带回的源（RSS / Telegram）用；feed 侧的对称物是
     StaticFeedLoader。
     """
+
+    in_memory = True
 
     def __init__(self, doc: DetailDoc) -> None:
         self.doc = doc
@@ -202,9 +193,10 @@ class SliceCommentsLoader(CommentLoader):
     """整串评论已在内存的评论层加载器：翻页是本地切片，零额外请求。
 
     「详情一次拉全树」的源（HN / Reddit）的评论层共用；页宽
-    comment_page 控制首批与 Ctrl+N 增量。
+    comment_page 控制首批与每次增量（滚动 / Ctrl+N）。
     """
 
+    in_memory = True
     comment_page: ClassVar[int] = 20
 
     def __init__(self, comments: Sequence[Comment]) -> None:
@@ -235,7 +227,8 @@ class SliceDetailLoader(DetailLoader):
     （如 "HN"）；页宽 floor_page 有默认值，真要差异化再覆写。
     """
 
-    floor_page: ClassVar[int] = 15  # 首批与每次 Ctrl+N 的楼层数（内存切片，不是请求）
+    in_memory = True
+    floor_page: ClassVar[int] = 15  # 首批与每次增量（滚动 / Ctrl+N）的楼层数（内存切片）
 
     def __init__(
         self,

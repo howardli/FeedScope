@@ -10,7 +10,7 @@ import asyncio
 from typing import ClassVar
 
 import pytest
-from textual.widgets import Label
+from textual.widgets import Label, Static
 
 import feedscope.sources  # noqa: F401  先触发真实源注册
 from feedscope.core.errors import LoginRequired
@@ -385,7 +385,7 @@ async def _run_detail_wall_flow() -> None:
         # 取消：回详情屏，常驻红字提示（不再是裸 HTTP 码），面包屑标记未登录
         await pilot.press("escape")
         assert await settle(pilot, lambda: isinstance(app.screen, DetailScreen))
-        line = str(app.screen.query_one("#detail-loading", Label).content)
+        line = str(app.screen.query_one(".read-status", Static).content)
         assert "重新登录" in line and "Ctrl+U" in line, "常驻提示指明重登入口"
         assert app.sub_title == "未登录"
 

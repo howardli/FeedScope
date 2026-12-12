@@ -13,6 +13,7 @@ import pytest
 
 import feedscope.sources  # noqa: F401  import 即注册（单跑本文件时注册表才是满的）
 from feedscope.core.errors import SourceError
+from feedscope.core.loaders import StaticFeedLoader
 from feedscope.core.registry import get_source
 from feedscope.sources.rss import fetch
 from tests.sources.rss.fixtures import ATOM_XML, RSS_XML
@@ -129,19 +130,17 @@ def test_open_all_merges_and_isolates_failures(monkeypatch: pytest.MonkeyPatch, 
         asyncio.run(loader.close())
 
 
-def test_open_all_feeds_via_slice_loader(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """聚合流上屏走内存切片（几百条一次挂载会把无虚拟化的列表冻住秒级）：
-    loader 是 SliceFeedLoader，Ctrl+N 零请求补全到全部。"""
+def test_open_all_feeds_lists_everything_at_once(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """聚合流一次拉全、一次上屏：loader 是静态的、打开即到头，没有「切片放量」的
+    中间态（列表是虚拟列表，几千条也只是数据；从前每次只给 100 条，End 只能到已上屏
+    的末尾）。"""
     use_config(monkeypatch, tmp_path, _CFG)
     _routemock_http(monkeypatch)
     loader = asyncio.run(get_source("rss").open_feed("all"))
     try:
-        from feedscope.core.loaders import SliceFeedLoader
-
-        assert isinstance(loader, SliceFeedLoader)
-        while not loader.done:
-            asyncio.run(loader.load_more())
-        assert len(loader.items) == 3, "切片不动数据总量：翻完 = 全部上屏（3 条小样本）"
+        assert isinstance(loader, StaticFeedLoader)
+        assert len(loader.items) == 3, "全部条目都在（3 条小样本）"
+        assert loader.done and asyncio.run(loader.load_more()) == []
     finally:
         asyncio.run(loader.close())
 

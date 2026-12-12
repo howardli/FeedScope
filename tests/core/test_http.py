@@ -59,6 +59,33 @@ def test_get_raises_source_error_on_http_status(monkeypatch) -> None:
     msg = str(ei.value)
     assert "测试源 请求失败（HTTP 500）" in msg
     assert "https://x.test/boom" in msg  # 消息里带 URL，可定位
+    assert ei.value.status == 500, "状态码进结构化字段：UI 认 429 不靠消息文本"
+
+
+def test_status_error_carries_retry_after(monkeypatch) -> None:
+    """429 带 Retry-After：秒数进 retry_after，UI 的限流冷却按它定时长；没带为 None
+    （UI 退回固定冷却）。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, text="slow down", headers={"Retry-After": "42"}, request=request)
+
+    mock_http(monkeypatch, handler)
+    with pytest.raises(SourceError) as ei:
+        asyncio.run(http.get("https://x.test/busy", source="测试源"))
+    assert ei.value.status == 429 and ei.value.retry_after == 42.0
+
+    mock_http(monkeypatch, lambda request: httpx.Response(503, request=request))
+    with pytest.raises(SourceError) as ei:
+        asyncio.run(http.get("https://x.test/tired", source="测试源"))
+    assert ei.value.status == 503 and ei.value.retry_after is None
+
+
+def test_retry_after_seconds_accepts_delay_form_only() -> None:
+    """只认「延迟秒数」写法：HTTP 日期形态、0 与负数都当没给。"""
+    assert http.retry_after_seconds({}) is None
+    assert http.retry_after_seconds({"Retry-After": "7"}) == 7.0
+    assert http.retry_after_seconds({"Retry-After": "0"}) is None
+    assert http.retry_after_seconds({"Retry-After": "-3"}) is None
+    assert http.retry_after_seconds({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}) is None
 
 
 def test_get_raises_source_error_on_timeout(monkeypatch) -> None:

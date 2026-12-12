@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 
-from textual.widgets import ListView
-
 from feedscope.core import config
 from feedscope.core.models import FeedItem
 from feedscope.core.registry import _REGISTRY
@@ -18,10 +16,10 @@ from feedscope.core.timefmt import (
     twitter_epoch,
 )
 from feedscope.ui.app import FeedScopeApp
-from feedscope.ui.layout import time_col_width
+from feedscope.ui.layout import TIME_COL_WIDTH, time_col_width
 from tests.support.env import use_config
 from tests.support.stubs import StubSource, StubSourceTwo
-from tests.support.tui import settle
+from tests.support.tui import main_list, row_line, settle
 
 _NOW = 1_750_000_000  # 2025-06-15（北京时间 23:06）：固定锚，断言与环境钟解耦
 _MIN = 60
@@ -131,16 +129,15 @@ async def _run_time_column() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
         assert await settle(pilot, lambda: len(app.main.items) == 3)
-        view = app.query_one("#feed", ListView)
-        times = view.query(".item-time")
-        assert len(times) == 3, "批内有 published：全部行都占时间列（无时间条目空占位）"
-        assert len({t.region.x for t in times}) == 1, "时间列跨行 x 一致（成列）"
-        texts = [str(w.content) for w in times]
-        assert texts == ["0m", "1h", ""], "档位随时间距就位；无时间条目空占位（不串列）"
+        view = main_list(app)
+        assert view.columns.time == TIME_COL_WIDTH + 1, "批内有 published：时间列成列"
+        # 档位随时间距就位；无时间条目空占位（不串列）
+        assert [row.time for row in view.rows] == ["0m", "1h", ""]
+        # 右对齐成列：两条的时间文本右缘在同一列
+        edges = {row_line(view, i).index(text) + len(text) for i, text in enumerate(("0m", "1h"))}
+        assert len(edges) == 1, "时间列跨行右缘一致（成列）"
 
         # 对照：切到无 published 的源，列消失（源切换后重绘是异步 worker，等它落地）
         await pilot.press("tab")
         assert await settle(pilot, lambda: app.main.current_source.source_id == "stub2")
-        assert await settle(
-            pilot, lambda: not app.query_one("#feed", ListView).query(".item-time")
-        )
+        assert await settle(pilot, lambda: len(view.rows) == 1 and view.columns.time == 0)

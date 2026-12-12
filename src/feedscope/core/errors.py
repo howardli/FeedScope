@@ -21,13 +21,20 @@ class SourceError(Exception):
     包成它；UI 出口对它直接展示消息，对其他技术异常才补「源标签 + 失败」前缀。
 
     status 是引发失败的结构化 HTTP 状态码（无则 None）：语义判定（401/403
-    转登录引导、404 转消亡文案等）只看它，绝不从消息文本猜——消息是给人
-    看的翻译文案，措辞一变控制流就断。
+    转登录引导、404 转消亡文案、429 转限流冷却等）只看它，绝不从消息文本
+    猜——消息是给人看的翻译文案，措辞一变控制流就断。
+
+    retry_after 是 429 响应里 Retry-After 给的秒数：取数通道拿得到就带上
+    （httpx 源在 core/http.py），UI 的限流冷却按它定时长；拿不到为 None，
+    UI 退回固定冷却。
     """
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, status: int | None = None, retry_after: float | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 class LoginRequired(SourceError):

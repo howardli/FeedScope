@@ -6,7 +6,7 @@ import asyncio
 import re
 
 import pytest
-from textual.widgets import Label, ListView
+from textual.widgets import Label
 
 from feedscope.core.registry import _REGISTRY
 from feedscope.ui.app import FeedScopeApp
@@ -16,7 +16,7 @@ from feedscope.ui.screens.favorites import FavoritesScreen
 from feedscope.ui.screens.main import MainScreen
 from feedscope.ui.widgets import FeedNavItem
 from tests.support.stubs import StubSource
-from tests.support.tui import last_notification, settle
+from tests.support.tui import last_notification, main_list, row_marks, settle
 
 
 @pytest.fixture()
@@ -43,8 +43,7 @@ def _badge_num(app: FeedScopeApp) -> int:
 
 def _rows(app: FeedScopeApp) -> list[str]:
     """主列表逐行圆点。"""
-    view = app.main.query_one("#feed", ListView)
-    return [str(r.query_one(".item-mark", Label).content) for r in view.children]
+    return row_marks(main_list(app))
 
 
 def test_sidebar_badge_decrements_live(stub_registry) -> None:
@@ -117,7 +116,8 @@ async def _run_mark_all() -> None:
         # 过滤态下的清仓：全空 + 专属空态指路
         await pilot.press("f4")
         assert await settle(pilot, lambda: app.main._shown() == [])
-        await settle(pilot, lambda: None)
+        await asyncio.sleep(0.3)  # 空转几拍：给迟到的重排 / 补货机会露头，空态不能被它们盖掉
+        await pilot.pause()
         hint = app.main.query_one("#empty-hint", Label)
         assert hint.display and "F4" in str(hint.content)
 
@@ -165,7 +165,7 @@ async def _run_toggle_in_filter() -> None:
         assert app.sub_title.startswith("2 条"), "状态行计数同步"
 
 
-def test_load_more_updates_badge(stub_registry) -> None:
+def test_load_more_updates_badge(paged_registry) -> None:
     """Ctrl+N 增量批：状态行与边栏角标都跟上（漏刷新边栏 = 停在旧值）。"""
     asyncio.run(_run_load_more_badge())
 
@@ -173,13 +173,13 @@ def test_load_more_updates_badge(stub_registry) -> None:
 async def _run_load_more_badge() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
-        assert await settle(pilot, lambda: len(app.main.items) == 3)
-        assert await settle(pilot, lambda: _badge_num(app) == 3)
+        assert await settle(pilot, lambda: len(app.main.items) == 40)
+        assert await settle(pilot, lambda: _badge_num(app) == 40)
         await pilot.press("ctrl+n")
-        assert await settle(pilot, lambda: len(app.main.items) == 5)
-        # 全新状态：首批 3 新 + 增量 2 新 = 本次会话累计 5 新（计数是累计的）
-        assert app.sub_title == "5 条 · 5 新"
-        assert await settle(pilot, lambda: _badge_num(app) == 5), "角标随增量批更新"
+        assert await settle(pilot, lambda: len(app.main.items) == 42)
+        # 全新状态：首批 40 新 + 增量 2 新 = 本次会话累计 42 新（计数是累计的）
+        assert app.sub_title == "42 条 · 42 新"
+        assert await settle(pilot, lambda: _badge_num(app) == 42), "角标随增量批更新"
 
 
 def test_back_to_back_sidebar_refreshes(stub_registry) -> None:
@@ -199,6 +199,35 @@ async def _run_rapid_refresh() -> None:
         assert await settle(pilot, lambda: _badge_num(app) == 3)
         ids = [w.id for w in app.main.query_one("#feed-nav").children if w.id]
         assert len(ids) == len(set(ids)), f"边栏出现重复 id：{ids}"
+
+
+def test_navigation_rebuilds_never_interleave(stub_registry) -> None:
+    """切流（高亮跟随的那次重建）与抓取收尾请求的那次重建背靠背到达，两侧导航各只
+    挂一份。从前切站切流是直接 await 重建、抓取后走调度器：两条路一前一后交错挂载，
+    旧项没摘净就挂新项 → DuplicateIds 崩溃面板（真机快操作可复现）。现在所有入口
+    都只经调度器排程。"""
+
+    async def flow() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=(90, 36)) as pilot:
+            assert await settle(pilot, lambda: len(app.main.items) == 3)
+            main = app.main
+            loop = asyncio.get_running_loop()
+            # 调度器请求插在切流动作让出事件循环的那一刻：与它「同时」到达
+            loop.call_soon(main._refresh_sidebar)
+            loop.call_soon(main._refresh_tabs)
+            await main.action_select_feed(1)
+            assert await settle(pilot, lambda: main.flow.loader is not None)
+            assert type(app.screen) is MainScreen, "没有崩溃面板"
+            for container, ids in (("#feed-nav", ["feed-nav-0", "feed-nav-1"]), ("#source-tabs", ["source-tab-0"])):
+                mounted = [w.id for w in main.query_one(container).children if w.id]
+                assert mounted == ids, f"{container}：{mounted}"
+            assert main.query_one("#feed-nav-1", FeedNavItem).has_class("feed-nav-active"), "高亮跟到最新"
+            await main.action_select_feed(0)
+            assert await settle(pilot, lambda: main.current_feed == "one" and main.flow.loader is not None)
+            assert main.query_one("#feed-nav-0", FeedNavItem).has_class("feed-nav-active")
+
+    asyncio.run(flow())
 
 
 def test_footer_labels_are_translated(stub_registry) -> None:

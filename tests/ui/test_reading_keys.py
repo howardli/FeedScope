@@ -13,13 +13,13 @@ from __future__ import annotations
 import asyncio
 
 from textual.css.query import NoMatches
-from textual.widgets import ListView
 
 from feedscope.core.registry import _REGISTRY
 from feedscope.core.source import Source
 from feedscope.ui.app import FeedScopeApp
 from feedscope.ui.screens.detail import DetailScreen
 from feedscope.ui.screens.favorites import FavoritesScreen
+from feedscope.ui.virtual_list import VirtualList
 from tests.support.stubs import SourceA, SourceB, doc_item
 from tests.support.tui import last_notification, settle
 
@@ -38,13 +38,13 @@ def _restore(saved: dict) -> None:
 
 def _shown(app: FeedScopeApp, view_id: str) -> int:
     """当前屏列表的选中下标（App.query 只查当前屏，要从 app.screen 查）。"""
-    return app.screen.query_one(view_id, ListView).index or 0
+    return app.screen.query_one(view_id, VirtualList).index or 0
 
 
 def _rows(app: FeedScopeApp) -> list:
-    """收藏屏已挂载的行（屏还没挂上 / 还没建行时为空，供 settle 轮询）。"""
+    """收藏屏的行集（屏还没挂上 / 还没建行时为空，供 settle 轮询）。"""
     try:
-        return list(app.screen.query_one("#fav-list", ListView).children)
+        return app.screen.query_one("#fav-list", VirtualList).rows
     except NoMatches:
         return []
 
@@ -111,7 +111,7 @@ async def _favorites_flow() -> None:
 
         await pilot.press("f3")
         assert await settle(pilot, lambda: isinstance(app.screen, FavoritesScreen) and len(_rows(app)) == 3)
-        assert await settle(pilot, lambda: app.screen.query_one("#fav-list", ListView).has_focus)
+        assert await settle(pilot, lambda: app.screen.query_one("#fav-list", VirtualList).has_focus)
         await pilot.press("down")  # 停在 kb:i0（ka 的 video 条目不进详情）
         assert _shown(app, "#fav-list") == 1
         await pilot.press("enter")

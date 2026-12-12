@@ -4,7 +4,32 @@ from __future__ import annotations
 
 import asyncio
 
+from rich.style import Style
 from textual.pilot import Pilot
+from textual.widgets import Input
+
+from feedscope.ui.list_render import MARK_UNREAD, RowStyle, row_strip
+from feedscope.ui.widgets import FeedListView
+
+_NO_STYLE = RowStyle(Style(), Style(), Style(), Style(), Style())  # 只看文本，不看样式
+
+
+def main_list(app) -> FeedListView:
+    """主屏的条目列表。
+
+    行是数据不是部件（ui/virtual_list.py）：条目看 rows[i].item，列文本看 rows[i] 的
+    meta / tag / time，圆点用 row_marks——断言不伸手进控件内部。"""
+    return app.main.query_one("#feed", FeedListView)
+
+
+def row_marks(view) -> list[str]:
+    """列表逐行的圆点（"●" 未读 / "" 已读），按画出来会是什么给。"""
+    return [MARK_UNREAD if row.unread else "" for row in view.rows]
+
+
+def row_line(view, index: int) -> str:
+    """第 index 行首行画出来的文本（不带样式）：列成不成列、哪一列放了什么，看它。"""
+    return row_strip(view.rows[index], 0, 200, view.columns, _NO_STYLE).text
 
 
 async def settle(pilot: Pilot, cond, timeout: float = 5.0) -> bool:
@@ -16,6 +41,16 @@ async def settle(pilot: Pilot, cond, timeout: float = 5.0) -> bool:
         if cond():
             return True
     return cond()
+
+
+async def filter_by(pilot: Pilot, text: str) -> None:
+    """/ 标题过滤：弹输入层，填词回车（走 Input 的 enter 绑定，值即 Submitted 的值）。
+
+    CJK 词没法经 Pilot 直注按键（press 吃键名不吃文本），值直接写进 Input.value。"""
+    await pilot.press("/")
+    await settle(pilot, lambda: pilot.app.screen.query("#input-line"))
+    pilot.app.screen.query_one("#input-line", Input).value = text
+    await pilot.press("enter")
 
 
 def last_notification(app) -> str:

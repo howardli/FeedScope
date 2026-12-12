@@ -9,14 +9,15 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from textual.widgets import Input, Label, ListView
+from textual.widgets import Input, Label
 
 from feedscope.core.registry import _REGISTRY
 from feedscope.ui.app import FeedScopeApp
 from feedscope.ui.screens.favorites import FavoritesScreen
 from feedscope.ui.screens.main import MainScreen
+from feedscope.ui.virtual_list import VirtualList
 from tests.support.stubs import StubSource, StubSourceTwo
-from tests.support.tui import last_notification, settle
+from tests.support.tui import last_notification, main_list, settle
 
 
 @pytest.fixture()
@@ -98,16 +99,16 @@ async def _run_compose() -> None:
         )
         # AND 组合：过滤命中 1 条未读语义外的东西——先关 F4 恢复全量再设过滤
         await pilot.press("f4")
-        assert await settle(pilot, lambda: len(app.query_one("#feed", ListView).children) == 3)
+        assert await settle(pilot, lambda: len(main_list(app).rows) == 3)
         await _filter_by(pilot, "第1条")
-        assert await settle(pilot, lambda: len(app.query_one("#feed", ListView).children) == 1)
+        assert await settle(pilot, lambda: len(main_list(app).rows) == 1)
         # 两开关并存且全滤光：给更具体的标题过滤那条（取消一条即可见另一条原因）
         await pilot.press("f4")
         assert await settle(
             pilot, lambda: "清除过滤" in str(app.query_one("#empty-hint", Label).content)
         )
         await pilot.press("f4")  # 关 F4：标题过滤还在但没滤光 → 恢复 1 行
-        assert await settle(pilot, lambda: len(app.query_one("#feed", ListView).children) == 1)
+        assert await settle(pilot, lambda: len(main_list(app).rows) == 1)
 
 
 def test_jump_unread_wraps_and_reports(two_source_registry) -> None:
@@ -119,7 +120,7 @@ async def _run_jump() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
         assert await settle(pilot, lambda: len(app.main.items) == 3)
-        view = app.query_one("#feed", ListView)
+        view = main_list(app)
         app.state.mark_read("stub", "i0")  # 只有 i1/i2 未读
         await pilot.press("]")
         assert view.index == 1, "从 0 跳到首条未读"
@@ -133,7 +134,7 @@ async def _run_jump() -> None:
         assert view.index == 0, "反向环扫回绕到 0"
 
 
-def test_load_more_under_filter_keeps_rows_aligned(stub_registry) -> None:
+def test_load_more_under_filter_keeps_rows_aligned(paged_registry) -> None:
     """过滤态 Ctrl+N：行集重算而不是裸追加——修复前追加分支把不匹配词的新行
     直接挂上屏，行与 current_item()/_row_mark() 按 _shown() 的寻址从此错位。"""
     asyncio.run(_run_more_under_filter())
@@ -142,13 +143,13 @@ def test_load_more_under_filter_keeps_rows_aligned(stub_registry) -> None:
 async def _run_more_under_filter() -> None:
     app = FeedScopeApp()
     async with app.run_test(size=(90, 36)) as pilot:
-        assert await settle(pilot, lambda: len(app.main.items) == 3)
+        assert await settle(pilot, lambda: len(app.main.items) == 40)
         await _filter_by(pilot, "第1条")
-        assert await settle(pilot, lambda: len(app.query_one("#feed", ListView).children) == 1)
-        await pilot.press("ctrl+n")  # 增量批 i10/i11（「第10条」不含子串「第1条」）
-        assert await settle(pilot, lambda: len(app.main.items) == 5)
-        view = app.query_one("#feed", ListView)
-        assert len(view.children) == 1, "新批不匹配词：不该上屏成行"
+        assert await settle(pilot, lambda: len(main_list(app).rows) == 1)
+        await pilot.press("ctrl+n")  # 增量批 i40/i41（「第40条」不含子串「第1条」）
+        assert await settle(pilot, lambda: len(app.main.items) == 42)
+        view = main_list(app)
+        assert len(view.rows) == 1, "新批不匹配词：不该上屏成行"
         assert len(app.main._shown()) == 1
         assert app.main.current_item().id == "i1", "选中行仍指向匹配的那条"
 
@@ -188,12 +189,12 @@ async def _run_fav_filter() -> None:
         assert await settle(pilot, lambda: len(fav.items) == 2)
 
         await _filter_by(pilot, "第1条")
-        view = fav.query_one("#fav-list", ListView)
-        assert await settle(pilot, lambda: len(view.children) == 1), "行集是异步重画"
+        view = fav.query_one("#fav-list", VirtualList)
+        assert await settle(pilot, lambda: len(view.rows) == 1), "行集重画"
         assert app.sub_title == '收藏 1 条 · 过滤「第1条」'
 
         await _filter_by(pilot, "不存在的词")
-        assert await settle(pilot, lambda: not fav.query_one("#fav-list", ListView).children)
+        assert await settle(pilot, lambda: not fav.query_one("#fav-list", VirtualList).rows)
         assert "清除过滤" in str(fav.query_one("#fav-empty", Label).content)
 
         await _filter_by(pilot, "")

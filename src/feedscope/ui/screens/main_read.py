@@ -4,8 +4,9 @@
 MainReadScreen（本模块）→ MainScreen（取数上屏与渲染）。
 
 本层拥有「行集」一族：全量原料 items、两个过滤开关（F4 未读 / 标题过滤）、
-行集的唯一映射 _shown()、当前选中 current_item()，以及已读状态的行级同步。
-重排（rebuild_rows）交给取数协作者 self.flow，本层不再向叶子要抽象钩子。
+行集的唯一映射 _shown()，以及已读状态的行级同步。行集进了列表就是列表的行
+（ui/virtual_list.VirtualList）：当前选中、未读跳转、换篇推进都问列表，不再各留
+一份下标。重排（rebuild_rows）交给取数协作者 self.flow，本层不再向叶子要抽象钩子。
 """
 
 from __future__ import annotations
@@ -13,14 +14,13 @@ from __future__ import annotations
 from typing import ClassVar
 
 from textual.binding import Binding
-from textual.widgets import ListView
 
 from feedscope.core.i18n import t
 from feedscope.core.models import FeedItem
 from feedscope.ui import Bindings, feedback
 from feedscope.ui.dialogs import ConfirmScreen, ask_title_filter
-from feedscope.ui.list_render import MARK_UNREAD, jump_unread, update_row_mark
 from feedscope.ui.screens.main_nav import MainNavScreen
+from feedscope.ui.widgets import FeedListView
 
 
 class MainReadScreen(MainNavScreen):
@@ -52,14 +52,8 @@ class MainReadScreen(MainNavScreen):
         self._title_filter: str | None = None
 
     def current_item(self) -> FeedItem | None:
-        """列表当前选中条目（行集 × 列表选中下标）。"""
-        shown = self._shown()
-        if not shown:
-            return None
-        view = self.query_one("#feed", ListView)
-        if view.index is None or view.index >= len(shown):
-            return None
-        return shown[view.index]
+        """列表当前选中条目：列表里的行就是行集 _shown()，光标在哪条就是哪条。"""
+        return self.query_one("#feed", FeedListView).current
 
     # ---- 行集（行↔条目的唯一映射；渲染/同步/计数全部走这里）----
 
@@ -83,13 +77,13 @@ class MainReadScreen(MainNavScreen):
 
     # ---- 已读/未读（状态在 core/store.py，行首圆点见 ui/list_render.py）----
 
-    def _row_mark(self, it: FeedItem) -> str:
+    def _is_unread(self, it: FeedItem) -> bool:
         """行首圆点二态：未读 ●（编辑器蓝）、已读空。
 
         未读是持久态——刷新/重启/缓存先画共用同一条规则，圆点只随「打开」
         消失（传统阅读器语义）；「本批新了几条」不进行标记，归状态行计数。
         """
-        return "" if self._tui.state.is_read(it.source, it.id) else MARK_UNREAD
+        return not self._tui.state.is_read(it.source, it.id)
 
     def _mark_read(self, item: FeedItem) -> None:
         """打开即已读（Enter 进详情 / 浏览器兜底 / ←/→ 换篇 / Ctrl+O）。
@@ -111,21 +105,15 @@ class MainReadScreen(MainNavScreen):
         """
         self._refresh_sidebar()
         if self._unread_only:
-            # rebuild 走独立组（同组 exclusive 只互相串行）：与 _refresh 共用
-            # default 组会把在途刷新整个取消——状态行卡在「加载中」且无失败
-            # 提示。过滤态重画与刷新的最终 _paint_items 都经 _shown()，并发
-            # 各画各的仍然一致
-            self.run_worker(self.flow.rebuild_rows(), group="rebuild", exclusive=True)
+            self.flow.rebuild_rows()  # 同步换行集：没有半截列表可供在途的刷新撞上
         elif item is not None:
             self._update_row_mark(item)
 
     def _update_row_mark(self, item: FeedItem) -> None:
-        """单行圆点就地重算（标记/切换不重建整表；重建路径自会走 _row_mark）。
-        定位与置灰收口在 list_render.update_row_mark——按 (source, id) 寻址
-        而不是对象相等（收藏屏回写传的是快照副本）；收藏屏同名方法同一条路。"""
-        update_row_mark(
-            self.query_one("#feed", ListView), self._shown(), item, self._row_mark(item)
-        )
+        """单行圆点就地重算（标记/切换不重建整表；重建路径自会按未读态画）。
+        列表按 (source, id) 寻址而不是对象相等（收藏屏回写传的是快照副本）；
+        收藏屏同名方法同一条路。"""
+        self.query_one("#feed", FeedListView).mark_item(item, self._is_unread(item))
 
     # ---- 动作：过滤与未读导航 ----
 
@@ -135,8 +123,8 @@ class MainReadScreen(MainNavScreen):
         feedback.info(
             self, t("main.toast_unread_on" if self._unread_only else "main.toast_unread_off")
         )
-        # rebuild 走独立组（组语义见 _sync_after_read 的注释）
-        self.run_worker(self.flow.rebuild_rows(), group="rebuild", exclusive=True)
+        self.flow.fill.resume()  # 行集变了：上一轮「一批全被过滤掉」的停手不作数
+        self.flow.rebuild_rows()
 
     def action_title_filter(self) -> None:
         """/：标题过滤（newsboat 惯例，会话级）。弹输入层：Enter 设词（大小写
@@ -149,7 +137,8 @@ class MainReadScreen(MainNavScreen):
         if new == self._title_filter:
             return  # Esc/词没变：不动现有过滤（取消输入 ≠ 清除过滤）
         self._title_filter = new
-        await self.flow.rebuild_rows()
+        self.flow.fill.resume()  # 同 F4：行集变了，自动补货重新上膛
+        self.flow.rebuild_rows()
 
     def action_next_unread(self) -> None:
         """]：环扫跳到下一条未读（详情屏换楼层同键）。"""
@@ -162,11 +151,8 @@ class MainReadScreen(MainNavScreen):
     def _jump_unread(self, delta: int) -> None:
         """沿 delta 方向环扫一圈找首条未读（环扫本体在 list_render.jump_unread，
         收藏屏共用）；一圈无未读 toast 收尾。F4 过滤态天然兼容（行集本就是未读）。"""
-        if not jump_unread(
-            self.query_one("#feed", ListView),
-            self._shown(),
-            lambda it: self._tui.state.is_read(it.source, it.id),
-            delta,
+        if not self.query_one("#feed", FeedListView).jump_unread(
+            lambda it: self._tui.state.is_read(it.source, it.id), delta
         ):
             feedback.info(self, t("main.no_unread"))
             return
@@ -191,7 +177,7 @@ class MainReadScreen(MainNavScreen):
         n = len(self.items)
         self._tui.state.mark_all_read(self.items, self.current_feed)
         feedback.info(self, t("main.toast_marked_all", n=n))
-        await self.flow.rebuild_rows()
+        self.flow.rebuild_rows()
         self._refresh_sidebar()
 
     def action_toggle_read(self) -> None:

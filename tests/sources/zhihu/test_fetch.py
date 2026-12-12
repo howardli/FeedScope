@@ -15,7 +15,7 @@ import pytest
 
 import feedscope.sources.zhihu.fetch as zhihu_fetch
 from feedscope.core.browser import ChannelTab
-from feedscope.core.errors import LoginRequired
+from feedscope.core.errors import LoginRequired, SourceError
 from feedscope.sources.zhihu.fetch import (
     ZhihuApiFeedLoader,
     ZhihuQuestionLoader,
@@ -351,6 +351,35 @@ def test_comments_loader_stale_passes_through(monkeypatch) -> None:
     zf._tab._on_fetch = lambda req: (403, None)  # 首页已取，翻页撞 403
     with pytest.raises(LoginRequired, match="403"):
         asyncio.run(cm.load_more())
+    asyncio.run(cm.close())
+    asyncio.run(loader.close())
+
+
+def test_comments_loader_429_is_raised_for_cooldown(monkeypatch) -> None:
+    """评论翻页撞限流：429 不被「单页失败不判死」吞成空批——吞了 UI 就认不出限流，
+    滚动会一下一下地敲对方刚拒绝的请求。冷却时长与到点续上在 ui/scroll_load。"""
+    from feedscope.sources.zhihu import fetch as zf
+
+    loader = _open_loader(monkeypatch, FakePage())
+    cm = asyncio.run(loader.open_comments(0))
+    zf._tab._on_fetch = lambda req: (429, None)  # 翻页撞 429
+    with pytest.raises(SourceError) as caught:
+        asyncio.run(cm.load_more())
+    assert caught.value.status == 429
+    assert not cm.done, "没判死：冷却完还能接着翻"
+    asyncio.run(cm.close())
+    asyncio.run(loader.close())
+
+
+def test_comments_loader_other_page_failure_stays_retryable(monkeypatch) -> None:
+    """429 之外的失败照旧不判死（吞成空批，滚动 / Ctrl+N 可重试）——只放行限流一种。"""
+    from feedscope.sources.zhihu import fetch as zf
+
+    loader = _open_loader(monkeypatch, FakePage())
+    cm = asyncio.run(loader.open_comments(0))
+    zf._tab._on_fetch = lambda req: (500, None)
+    assert asyncio.run(cm.load_more()) == []
+    assert not cm.done
     asyncio.run(cm.close())
     asyncio.run(loader.close())
 

@@ -429,8 +429,11 @@ class ZhihuCommentsLoader(CommentLoader):
             comments, next_url, is_end = await _comment_page(self._next)
         except LoginRequired:
             raise  # 会话失效要见光（UI 指引重登），不算「单页失败可重试」
-        except SourceError:
-            return []  # 单页失败不判死：可以再按 Ctrl+N 重试
+        except SourceError as exc:
+            if exc.status == 429:
+                # 限流要见光：UI 据此冷却（ui/scroll_load.cooldown_for），吞了就丢信号
+                raise
+            return []  # 其余单页失败不判死：滚动 / Ctrl+N 可以重试
         new = dedup_by(comments, self._ids, key=lambda c: c.raw_id)
         self.comments.extend(new)
         self._next = next_url

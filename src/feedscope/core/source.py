@@ -21,7 +21,6 @@ from feedscope.core.i18n import t
 from feedscope.core.loaders import (
     DetailLoader,
     FeedLoader,
-    SliceFeedLoader,
     StaticDetailLoader,
     StaticFeedLoader,
 )
@@ -265,19 +264,11 @@ class Source(ABC):
 
         与 first_batch（增量 Loader 形态）并列的静态形态——「parse 全量 →
         require_feed_items → StaticFeedLoader」三行收一处（知乎热榜 / V2EX
-        这类一页几十条的小流同形；上百条的静态流用 sliced_feed 切片上屏）。
+        这类一页几十条的小流同形；RSS / Telegram「全部」这种一次拉全上千条的也走它
+        ——列表是虚拟列表，行是数据不是部件，几千条一次上屏也只是一次折行）。
         """
         require_feed_items(items, self.label_text, label)
         return StaticFeedLoader(items)
-
-    def sliced_feed(self, items: list[FeedItem], label: str) -> SliceFeedLoader:
-        """切片首屏出口：0 条守卫 + 内存切片 loader（数据一次拉全但量大的流用）。
-
-        与 static_feed 同一道守卫，区别只在首屏给 feed_page 条、Ctrl+N
-        增量补（零请求）——几百条一次性挂载会把无虚拟化的列表冻住秒级。
-        """
-        require_feed_items(items, self.label_text, label)
-        return SliceFeedLoader(items)
 
     async def first_batch(self, loader: FeedLoader, label: str) -> FeedLoader:
         """open_feed 的首屏出口：拉首批 + 0 条守卫，返回 loader 供直接 return。
@@ -366,14 +357,14 @@ class SubscribedSource(Source):
     async def open_feed(self, name: str) -> FeedLoader:
         if name == self.all_feed:
             items = await self._open_merged()
-            return SliceFeedLoader(items)  # 几百条聚合一次拉全，切片上屏防秒冻
+            return StaticFeedLoader(items)  # 聚合一次拉全、一次上屏（列表虚拟化，不必切片）
         feed = self._by_key.get(name)
         if feed is None:
             raise ValueError(t("errors.unknown_feed", name=name))
         return await self._open_one(feed)
 
     async def _open_merged(self) -> list[FeedItem]:
-        """「全部」聚合流的全部条目（一次并发拉全；上屏走 SliceFeedLoader 切片）。"""
+        """「全部」聚合流的全部条目（一次并发拉全，一次上屏）。"""
         if not self._by_key:
             # 订阅刚被删光的过渡窗口：旧实例还挂着「全部」流，别让空表走到
             # 0 条守卫报「站点可能已改版」——那是误导，指引才是实话

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, TypeVar
 
 import httpx
@@ -37,6 +38,21 @@ def get_client() -> httpx.AsyncClient:
             follow_redirects=True,
         )
     return _client
+
+
+def retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    """Retry-After 响应头给的秒数；没带、或不是「延迟秒数」形态（HTTP 日期）给 None。
+
+    限流冷却的时长以它为准（见 ui/scroll_load.cooldown_for）。只认最常见的
+    「多少秒后再来」写法：HTTP 日期形态当没给，UI 走固定冷却。"""
+    value = headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
 
 
 async def get(
@@ -65,8 +81,11 @@ async def get(
             t("errors.http_timeout", source=source, seconds=HTTP_TIMEOUT, url=url)
         ) from None
     except httpx.HTTPStatusError as exc:
+        # 状态码进结构化字段：UI 据它判语义（429 = 限流冷却），不从消息文本里猜
         raise SourceError(
-            t("errors.http_status", source=source, code=exc.response.status_code, url=url)
+            t("errors.http_status", source=source, code=exc.response.status_code, url=url),
+            status=exc.response.status_code,
+            retry_after=retry_after_seconds(exc.response.headers),
         ) from None
     except httpx.HTTPError as exc:
         raise SourceError(t("errors.http_failed", source=source, error=exc)) from exc

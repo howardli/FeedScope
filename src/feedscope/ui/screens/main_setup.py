@@ -15,9 +15,10 @@ main_resume.ResumeTracker）：它们要调用全链成员，所以由叶子类�
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from textual.screen import Screen
+from textual.worker import WorkType
 
 from feedscope.core import config, i18n
 from feedscope.core.i18n import t
@@ -93,21 +94,21 @@ class MainSetupScreen(Screen[None]):
             return
         # 先停在途的增量加载：旧 loader 的迟到写入会把条目混进新列表（索引错位）
         self.workers.cancel_group(self, "more")
-        self.run_worker(self.flow.refresh(), exclusive=True)
+        # 给 worker 协程函数而不是协程对象：连着切站切流时，前一次刷新还没轮到就被
+        # exclusive 取消——协程对象从没被 await 过，Python 会报 never awaited；函数要到
+        # 启动才被调用，没有东西可落空。cast 只是过 mypy：WorkType 是三个泛型分支的
+        # 并集，它对可调用的实参解不出类型参数，值没变
+        self.run_worker(cast("WorkType[None]", self.flow.refresh), exclusive=True)
 
     # ---- 只有叶子能实现的渲染钩子（控件是叶子 compose 的）----
 
     @abstractmethod
-    async def _render_source_tabs(self) -> None:
-        """重建顶部站点 tab 条（高亮当前源；实现见 MainScreen）。"""
-
-    @abstractmethod
-    async def _render_feed_sidebar(self) -> None:
-        """重建左侧信息流边栏（高亮当前流；实现见 MainScreen）。"""
+    def _refresh_tabs(self) -> None:
+        """请求重建顶部站点 tab 条（高亮当前源；实现见 MainScreen）。"""
 
     @abstractmethod
     def _refresh_sidebar(self) -> None:
-        """请求边栏角标重建（实现见 MainScreen）。"""
+        """请求重建左侧信息流边栏（高亮当前流、未读角标；实现见 MainScreen）。"""
 
     def _enabled_sources(self) -> list[Source]:
         """按配置取启用的源，展示顺序 = enabled 的书写顺序（= 用户勾选顺序）。
@@ -164,10 +165,10 @@ class MainSetupScreen(Screen[None]):
 
     async def _bootstrap(self) -> None:
         """初始渲染：先回到上次停下的位置（tab 条 / 边栏一画出来高亮就是对的），
-        再重建它们（异步，等旧子项摘除），随后才开始抓取。"""
+        再请求重建它们，随后才开始抓取。"""
         self.resume.restore()
-        await self._render_source_tabs()
-        await self._render_feed_sidebar()
+        self._refresh_tabs()
+        self._refresh_sidebar()
         self.action_refresh()
 
     def _setup_entries(self) -> list[tuple[str, str]]:
@@ -212,8 +213,8 @@ class MainSetupScreen(Screen[None]):
         """
         self._rebuild_enabled(ids)
         self._hint_empty_subscribables(ids)
-        await self._render_source_tabs()
-        await self._render_feed_sidebar()
+        self._refresh_tabs()
+        self._refresh_sidebar()
         self.action_refresh()
 
     def _hint_empty_subscribables(self, ids: list[str]) -> None:

@@ -10,9 +10,8 @@
 - 打开即已读与主屏同语义（Enter / Ctrl+O / ←/→ 换篇）；标记后顺带同步主屏
   同一条目的行圆点（主屏无 resume 重建，靠这里代更新）
 
-分页挂载 / 改宽重排 / 已读同步 / 换篇与未读导航的机械件在 LocalListScreen
-（搜索屏共用）；本屏只有收藏特有的三样：数据来自快照、Ctrl+F 取消收藏、
-/ 过滤的空态与状态行文案。
+换行集 / 已读同步 / 换篇与未读导航的机械件在 LocalListScreen（搜索屏共用）；
+本屏只有收藏特有的三样：数据来自快照、Ctrl+F 取消收藏、/ 过滤的空态与状态行文案。
 """
 
 from __future__ import annotations
@@ -21,18 +20,18 @@ from typing import ClassVar
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.widgets import Footer, Header, Label, ListView
+from textual.widgets import Footer, Header, Label
 
 from feedscope.core.i18n import t
 from feedscope.core.models import FeedItem
 from feedscope.ui import Bindings, feedback
 from feedscope.ui.labels import retranslate_bindings
-from feedscope.ui.list_render import LIST_ROW_CSS
 from feedscope.ui.screens.help import push_help
 from feedscope.ui.screens.local_list import LocalListScreen
+from feedscope.ui.virtual_list import VirtualList
 
 
-class _FavListView(ListView):
+class _FavListView(VirtualList):
     """Enter 归屏分派（show=False：页脚不露控件级键名，与主列表同一条纪律；
     描述给 F1 帮助页——控件要随 action_help 传进 push_help 才被扫到）。"""
 
@@ -53,7 +52,6 @@ class FavoritesScreen(LocalListScreen):
         Binding("ctrl+f", "unfavorite", "bindings.favorite", show=False),
         Binding("ctrl+o", "open_browser", "bindings.browser", show=False),
         Binding("ctrl+y", "copy_link", "bindings.copy", show=False),
-        Binding("ctrl+n", "more", "bindings.more", show=False),
         Binding("/", "title_filter", "bindings.title_filter", show=False),
         # 稍后读队列的未读三件套在这里最要紧（想回头细看的标回未读）：与主列表同键同义
         Binding("ctrl+r", "toggle_read", "bindings.toggle_read", show=False),
@@ -62,8 +60,7 @@ class FavoritesScreen(LocalListScreen):
         Binding("f1", "help", "bindings.help"),
     ]
 
-    # 行样式与主屏同源（见 list_render.LIST_ROW_CSS 的说明）；本屏只留私有规则
-    DEFAULT_CSS = LIST_ROW_CSS + """
+    DEFAULT_CSS = """
     #fav-empty { display: none; padding: 1 2; }
     """
 
@@ -78,11 +75,11 @@ class FavoritesScreen(LocalListScreen):
         yield Label("", id="fav-empty", markup=False)
         yield Footer()
 
-    async def on_mount(self) -> None:
+    def on_mount(self) -> None:
         retranslate_bindings(self)
         retranslate_bindings(self.query_one("#fav-list", _FavListView))
         self._remember_context()
-        await self._rebuild()
+        self._rebuild()
         self._list_view().focus()
 
     # ---- LocalListScreen 的差异件 ----
@@ -90,7 +87,7 @@ class FavoritesScreen(LocalListScreen):
     def _rows(self) -> list[FeedItem]:
         return self.items
 
-    async def _reload(self) -> None:
+    def _reload(self) -> None:
         """每次重建都重读快照：收藏可能在详情屏里被取消。"""
         self.items = [it for _, it in self._tui.state.favorites()]
 
@@ -99,18 +96,16 @@ class FavoritesScreen(LocalListScreen):
             return t("fav.empty_filter", q=self._filter or "")  # 有收藏但被过滤光：指路去关过滤
         return t("fav.empty")
 
-    def _status_text(self, total: int, mounted: int) -> str:
+    def _status_text(self, total: int) -> str:
         if self._filter:
             # Header 副标题不做标记解析（实测）：过滤词原样给，转义反而会露出反斜杠
             return t("fav.status_filtered", n=total, q=self._filter)
-        if mounted < total:
-            return t("fav.status_paged", n=total, m=mounted)
         return t("fav.status_count", n=total)
 
     # ---- 收藏特有 ----
 
     def action_unfavorite(self) -> None:
-        """Ctrl+F：取消当前收藏（全量快照随之删除），列表经合并式调度重建。"""
+        """Ctrl+F：取消当前收藏（全量快照随之删除），列表同步重建。"""
         item = self._current()
         if item is None:
             feedback.info(self, t("main.toast_no_selection"))

@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from textual.geometry import Region
 
 from feedscope.core import config
 from feedscope.core.registry import _REGISTRY
 from feedscope.ui import themes as theme_mod
 from feedscope.ui.app import FeedScopeApp
+from feedscope.ui.screens.detail import DetailScreen
+from feedscope.ui.screens.main import MainScreen
 from feedscope.ui.screens.theme import ThemeScreen
 from tests.support.env import use_config
 from tests.support.stubs import StubSource
-from tests.support.tui import last_notification, settle
+from tests.support.tui import last_notification, main_list, settle
 
 
 @pytest.fixture()
@@ -111,19 +114,34 @@ def test_ctrl_t_switches_live_and_persists(stub_registry, monkeypatch, tmp_path)
 
 
 def test_row_read_dimming_follows_marks(stub_registry) -> None:
-    """已读置灰随圆点同进退：读过的行带 row-read 类，未读不带。"""
-    from textual.widgets import ListView
+    """已读置灰随圆点同进退：未读行的标题是正文色，读过的换成置灰色（画出来的为准）。"""
 
     async def flow() -> None:
         app = FeedScopeApp()
         async with app.run_test(size=(90, 36)) as pilot:
             assert await settle(pilot, lambda: len(app.main.items) == 3)
-            view = app.main.query_one("#feed", ListView)
-            assert not view.children[0].has_class("row-read"), "未读不置灰"
+
+            async def row0_title_color() -> str:
+                """首行标题画出来的颜色。量之前把光标挪到第 3 行：光标行是蓝底，
+                标题跟着换色，比不出未读 / 已读。"""
+                view = main_list(app)
+                while view.index != 2:
+                    await pilot.press("down")
+                line = view.render_lines(Region(0, 0, view.size.width, 1))[0]
+                head = view.rows[0].item.title[:6]
+                return str(next(seg for seg in line if head in seg.text).style.color)
+
+            view = main_list(app)
+            plain = str(view.get_component_rich_style("vlist--row").color)
+            read = str(view.get_component_rich_style("vlist--read").color)
+            assert plain != read, "主题里正文色与置灰色本就得不同"
+            assert await row0_title_color() == plain, "未读不置灰"
+            await pilot.press("up", "up")  # 回到首行
             await pilot.press("enter")  # 打开即已读
-            assert await settle(pilot, lambda: len(app.screen.query("DetailScreen")) >= 0)
+            assert await settle(pilot, lambda: isinstance(app.screen, DetailScreen))
             await pilot.press("escape")
-            assert await settle(pilot, lambda: view.children[0].has_class("row-read")), "已读置灰"
+            assert await settle(pilot, lambda: isinstance(app.screen, MainScreen))
+            assert await row0_title_color() == read, "已读置灰"
 
     asyncio.run(flow())
 

@@ -108,8 +108,8 @@ async def _demo_read_mix(app: app_mod.FeedScopeApp, pilot) -> None:
         return
     for it in main.items[::3]:
         app.state.mark_read(it.source, it.id)
-    await main.flow.rebuild_rows()
-    await main._render_feed_sidebar()
+    main.flow.rebuild_rows()
+    main._refresh_sidebar()
     for _ in range(2):
         await pilot.pause()
 

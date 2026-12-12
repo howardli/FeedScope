@@ -3,7 +3,8 @@
 多层递进的第二层：列表 -> 这里（回答流）-> 回答详情屏（评论层）。
 Enter 进「视口正在阅读」的那个回答（读到哪进哪）；评论不随首批抓取
 （首载要快），楼层头部只带评论数引导。翻页动线 / 尾行状态机 / ←/→ 换篇
-的机械件在 PagedReadingScreen，本屏只剩首载编排、整屏渲染与 Enter 分派。
+（旧内容压暗留到新内容到手）的机械件在 PagedReadingScreen，本屏只剩首载
+编排、整屏渲染与 Enter 分派。
 """
 
 from __future__ import annotations
@@ -14,9 +15,8 @@ from typing import ClassVar
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
 from textual.widget import Widget
-from textual.widgets import Footer, Header, Label, Markdown, Static
+from textual.widgets import Footer, Header, Label, Static
 
 from feedscope.core.errors import LoginRequired
 from feedscope.core.i18n import t
@@ -29,23 +29,25 @@ from feedscope.ui.screens.answer import AnswerScreen
 from feedscope.ui.screens.reading import (
     READING_CSS,
     PagedReadingScreen,
+    body_markdown,
     dim_line,
     divider,
     floor_head,
 )
+from feedscope.ui.widgets import ReadingBody
 from feedscope.ui.wrap import wrap_markdown
 
 logger = getLogger(__name__)
 
 
 class DetailScreen(PagedReadingScreen):
-    """全屏阅读一个问题：Esc 返回（列表位置不变），Ctrl+N 加载更多回答，
-    ←/→ 换篇，]/[ 换到下一篇未读（newsboat 的 next-unread：读着一篇直接跳到
-    下一篇没读过的，不必退回列表）。"""
+    """全屏阅读一个问题：Esc 返回（列表位置不变），回答滚近底部自动加载
+    （Ctrl+N 立即加载），←/→ 换篇，]/[ 换到下一篇未读（newsboat 的
+    next-unread：读着一篇直接跳到下一篇没读过的，不必退回列表）。"""
 
     BINDINGS: ClassVar[Bindings] = [
-        # 键位全部非打印键（输入法免疫）：↑/↓ 滚动走焦点容器（VerticalScroll）
-        # 原生键，无需声明；Esc 返回继承自 ReadingScreen；ctrl+n/ctrl+o/ctrl+r
+        # 键位全部非打印键（输入法免疫）：↑/↓ / 翻页的滚动键声明在正文容器
+        # （ReadingBody）；Esc 返回继承自 ReadingScreen；ctrl+n/ctrl+o/ctrl+r
         # 继承自 PagedReadingScreen
         # Enter 的标签是占位（空串）：__init__ 换源词汇表；无评论层的源隐藏该键位
         Binding("enter", "pick_answer", "", show=False),
@@ -101,11 +103,11 @@ class DetailScreen(PagedReadingScreen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield VerticalScroll(id="detail-body")
+        yield ReadingBody(id="detail-body")  # 滚动 / 改尺寸上报（补货触发源）
         yield Footer()
 
-    def _body_scroll(self) -> VerticalScroll:
-        return self.query_one("#detail-body", VerticalScroll)
+    def _body_scroll(self) -> ReadingBody:
+        return self.query_one("#detail-body", ReadingBody)
 
     async def _mount_body(self) -> None:
         self._body_scroll().focus()
@@ -118,9 +120,13 @@ class DetailScreen(PagedReadingScreen):
     # ---- 首载与整屏渲染 ----
 
     async def _load(self) -> None:
-        body = self._body_scroll()
-        loading = Label(t("read.loading"), id="detail-loading")
-        await body.mount(loading)
+        """首载（首挂 / 换篇 / 失败后重试同一条路）。换篇时屏上是压暗的上一篇
+        （见 PagedReadingScreen._retarget）：不另挂「加载中」行，标题栏说加载中，
+        结果到手经 _replace_body 一次换上。"""
+        if not self._switching:
+            # 首载 / 失败后重试：屏上只留一行「加载中…」（重试时顶替掉失败行）
+            await self._replace_body([Label(t("read.loading"), id="detail-loading")])
+        self.app.sub_title = t("read.loading")
         self._archived = False
         try:
             self.loader = await self.source.open_detail(self.item)
@@ -130,7 +136,7 @@ class DetailScreen(PagedReadingScreen):
             # 失效 + 未拒绝过才弹框）；拒绝后留常驻提示（重登后 Ctrl+N 重试）
             hint = t("main.hint_login", error=exc)
             self.app.sub_title = t("main.status_signed_out")
-            loading.update(f"[red]{escape(hint)}[/red]")
+            await self._replace_body([self._status_line(hint)])
             await self._tui.accounts.maybe_prompt(self.source, hint)
             return
         except Exception as exc:
@@ -141,7 +147,6 @@ class DetailScreen(PagedReadingScreen):
                 logger.info(
                     "原帖打不开，显示收藏存档 source=%s id=%s", self.source.source_id, self.item.id
                 )
-                loading.remove()
                 self.loader = StaticDetailLoader(archive)
                 self._archived = True
                 await self._show(archive)
@@ -152,14 +157,16 @@ class DetailScreen(PagedReadingScreen):
             )
             feedback.fail(self.app, self.source, exc)
             self.app.sub_title = t("read.status_failed")  # 常驻失败标记（与列表屏面包屑同一手法）
-            failure = t(
-                "read.load_failed_retry",
-                text=escape(feedback.failure_text(self.source, exc)),
-            )
-            loading.update(f"[red]{failure}[/red]")
+            reason = escape(feedback.failure_text(self.source, exc))
+            await self._replace_body([self._status_line(t("read.load_failed_retry", text=reason))])
             return
-        loading.remove()
         await self._show(self.loader.doc)
+
+    def _status_line(self, text: str) -> Static:
+        """屏内常驻的一行状态（登录指引 / 失败态）：纯文本出口，不做标记解析
+        （红字走样式类 .read-status）。不设 id——屏上那行「加载中…」占着
+        #detail-loading，换内容时两者会并存一瞬（见 _replace_body）。"""
+        return Static(text, markup=False, classes="read-status")
 
     async def _show(self, doc: DetailDoc) -> None:
         """首载成功与回退存档共用的收尾：按完成态定格 → 渲染 → 记宽。"""
@@ -167,20 +174,20 @@ class DetailScreen(PagedReadingScreen):
         if loader is None:
             return
         # 首批即到头（V2EX 一页全量 / HN·Reddit 楼层不足一页）：立刻按完成态渲染，
-        # 尾行给 EOF 标记而不是「Ctrl+N 加载更多」——按了也只会空跑一次
+        # 尾行给 EOF 标记而不是加载预告——反正取不到东西
         self._exhausted = loader.done
         await self._render_doc(doc)
         self._render_done()
         self.app.sub_title = doc.title[:50]
+        await self._page_settled()  # 没铺满视口就接着拉，直到铺满 / 到头
 
     def _archive_doc(self) -> DetailDoc | None:
         """收藏时随存的详情：已加载的正文与楼层（存档里没有按需抓取的评论层）。"""
         return self.loader.doc if self.loader is not None else None
 
     async def _retry(self) -> None:
-        """首载失败后的原地重试：摘掉失败行，重走一遍 _load。"""
-        for w in self.query("#detail-loading"):
-            await w.remove()
+        """首载失败后的原地重试：重走一遍 _load，「加载中…」顶替掉失败行（换篇在途
+        的 Ctrl+N 进不来，见 _guard_switching）。"""
         await self._load()
 
     async def _render_doc(self, doc: DetailDoc | None = None) -> None:
@@ -190,23 +197,23 @@ class DetailScreen(PagedReadingScreen):
             return  # 未加载完成（换篇/关闭的竞态窗口）：无内容可渲染
         if doc is None:
             doc = loader.doc  # 重排路径：doc 即已加载的全部内容
-        widgets: list[Widget] = [Static(escape(doc.title), id="detail-title", classes="read-title")]
+        # 正文部件不带 id（样式与定位走类名）：换篇时新旧内容会在同一帧里并存
+        # （旧的先让位、新的挂好再摘，见 _replace_body），同父节点下 id 撞了挂不上。
+        # 留 id 的只有状态行（#detail-loading），它任何时刻至多一个
+        widgets: list[Widget] = [Static(escape(doc.title), classes="read-title")]
         if doc.meta or doc.time:
             meta = " · ".join(x for x in (doc.meta, doc.time) if x)  # 正文发布时间并入元信息行
-            widgets.append(
-                Static(f"[dim]{escape(meta)}[/dim]", id="detail-meta", classes="read-meta")
-            )
+            widgets.append(Static(f"[dim]{escape(meta)}[/dim]", classes="read-meta"))
         if self._archived:
             # 不是最新内容：明说这是收藏那一刻的存档（原帖此刻打不开）
             widgets.append(dim_line(t("read.archived"), classes="read-meta"))
-        if doc.description_md:
-            widgets.append(
-                Markdown(
-                    wrap_markdown(doc.description_md, self._md_width()),
-                    id="detail-desc",
-                    classes="read-main",
-                )
+        # 空描述不出部件（见 body_markdown）
+        widgets.extend(
+            body_markdown(
+                wrap_markdown(doc.description_md, self._md_width()),
+                classes="read-main",
             )
+        )
         if doc.answers:
             # 正文与楼层之间的边界：分隔线 + 区块标题
             widgets.extend(
@@ -218,17 +225,12 @@ class DetailScreen(PagedReadingScreen):
             # 天生无楼层的完整文档（RSS 全文 / Telegram 帖）：没有「更多」
             # 也没有评论层，末尾只放纯 EOF 标记「（完）」——键位预告是常驻
             # Footer 的职责，尾行复读键位会被短帖读者当成正文的一部分；
-            # 置 exhausted 让 Ctrl+N 走「没有更多」反馈而不是空跑 load_more
+            # 置 exhausted：补货引擎据此不再取，Ctrl+N 走「没有更多」反馈
             self._exhausted = True
             widgets.append(dim_line(t("read.eof"), classes="tail-line tail-eof"))
-        elif self._exhausted:
-            widgets.append(
-                dim_line(t("read.no_more", unit=self._unit), classes="tail-line tail-eof")
-            )
         else:
-            self._hint = self._hint_widget()
-            widgets.append(self._hint)
-        await self._body_scroll().mount(*widgets)
+            widgets.extend(self._tail_widgets())  # 冷却中 / 到头 / 加载预告，见基类
+        await self._replace_body(widgets)
 
     def _hint_widget(self) -> Static:
         """尾行动线预告：只留 Footer 没有的语义增量（按了会加载/进入什么）；
@@ -257,7 +259,7 @@ class DetailScreen(PagedReadingScreen):
         return [
             divider(),
             head,
-            Markdown(wrap_markdown(ans.content_md, self._md_width()), classes="floor-body"),
+            *body_markdown(wrap_markdown(ans.content_md, self._md_width()), classes="floor-body"),
         ]
 
     async def _mount_batch(self, new: list[Answer]) -> None:
@@ -274,7 +276,7 @@ class DetailScreen(PagedReadingScreen):
 
     def action_pick_answer(self) -> None:
         """Enter：进「视口正在阅读」的那个回答的评论层（读到哪进哪，评论那时才请求）。"""
-        if self.loader is None or not self._rendered:
+        if self.loader is None or not self._rendered:  # 含换篇在途：屏上还是上一篇
             feedback.info(self.app, t("read.still_loading"))
             return
         if self._archived:

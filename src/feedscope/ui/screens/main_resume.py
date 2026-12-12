@@ -73,7 +73,7 @@ class ResumeTracker:
     def save(self) -> None:
         """退出时记下看到哪儿了（源 / 流 / 选中条目）。
 
-        条目读的是 cursor_id（选中变化的镜像，主屏在 ListView.Highlighted 里记下）
+        条目读的是 cursor_id（选中变化的镜像，主屏在 VirtualList.Highlighted 里记下）
         而不是去查列表：卸载钩子跑到的
         时候列表控件已经不在树上了，查不到。"""
         if not self.screen.sources:

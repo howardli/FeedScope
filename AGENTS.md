@@ -73,14 +73,16 @@ cli ──► commands ──► services ──► sources ──► core
 - 公开名 = 给别的模块用；带 `_` = 模块私有。跨模块要用的东西就给它公开名字
 - 常量与函数回到它们所属的模块，不设「杂物袋」模块（`core/const.py` 已溶解）
 - 同一件事只有一份实现：原子写 `core/jsonio`、去重 `core/loaders.dedup_by`、
-  拍平 `core/tree`、判登 `Source.logged_in`、列表步进 `ui/list_render.step_to`
+  拍平 `core/tree`、判登 `Source.logged_in`、列表的步进 / 未读环扫
+  (`VirtualList.step_to` / `jump_unread`)、列表行高 `list_render.layout_row`
+  （在列表里的行与还没上屏的行走同一个）、两侧导航的重建排程 `ui/coalesce`
 
 **源插件**（`sources/<id>/`）
 
 - `parse.py`：raw dict/HTML → 模型，纯函数；公开入口 `parse_*`，直接用夹具测
 - `fetch.py`：httpx 或常驻通道页签取数；持资源的 Loader 住这里
 - `__init__.py`：`@register` 的 Source 子类，只做能力声明与 `open_*` 分派；
-  首屏出口过 `require_feed_items`（或 `static_feed` / `sliced_feed` / `first_batch`）
+  首屏出口过 `require_feed_items`（或 `static_feed` / `first_batch`）
 - 需要登录：声明 `login_url` / `login_cookie` / `logout_cookies`，取数入口先
   `await self.require_login(...)`；cookie 在不在不可靠的源覆写 `logged_in()`
 - 可订阅：`subscribable = True` + 实现三个钩子（`subscription_input` /
@@ -91,7 +93,9 @@ cli ──► commands ──► services ──► sources ──► core
 **错误与日志**
 
 - 源侧失败抛 `SourceError`（消息是面向用户的当前语言文案）；要判语义用
-  `status` 字段，绝不匹配消息文本。未登录抛 `LoginRequired`
+  `status` 字段，绝不匹配消息文本。未登录抛 `LoginRequired`。取数通道拿得到
+  Retry-After 就填 `retry_after`（限流冷却的时长以它为准）；翻页 loader 不吞 429
+  （吞了 UI 就认不出限流；其余单页失败可以吞成空批）
 - 订阅业务失败抛 `SubscriptionError`；文件用法错误抛 `BadSubscriptionFile`（CLI 退 2）
 - 每个模块 `logger = logging.getLogger(__name__)`；宽捕获处写明为什么吞
 
@@ -106,6 +110,44 @@ cli ──► commands ──► services ──► sources ──► core
 - 主屏家族：状态各层自己初始化自己声明的，跨层的动线抽成协作者
   （`ui/screens/main_feed.py` 的 `FeedFlow`、`main_resume.py` 的 `ResumeTracker`）；
   归属表在 `ui/screens/__init__.py` 的 docstring，新状态先想清楚归谁
+- 列表与阅读屏自己补货：首批铺满视口，用户往下走、视口底边离已加载内容不足一屏就预取；
+  要不要补只由 `ui/layout.needs_more` 判，引擎只有 `ui/scroll_load.ScrollLoad` 一台——主列表
+  （`FeedFlow.fill`）、详情屏楼层与回答屏评论（`PagedReadingScreen.fill`）都只是它的宿主：
+  回答「能不能取、到没到头、内容多高、取一批」。触发（滚动 / 光标 / 改尺寸 / 重排收尾 /
+  回前台）一律 `request`，取数上屏与 Ctrl+N（`manual`）同一条路。Ctrl+N 留作手动出口；
+  自动补货在失败 / 拉空 / 一批全被过滤后停手，`resume` 重新上膛
+- 条目列表是虚拟列表（`ui/virtual_list.py`）：行是数据（`list_render.Row`）不是部件，
+  只画视口里那几行——开销不随行数增长，几千行也一次全量进列表（收藏 / 搜索不再分页）。
+  换行集 / 追加 / 标记同步完成，没有「挂一半」的中间态；行高即知即得。断言列表时读行
+  数据（`rows[i]`、`row_marks`）或看画出来的 Strip，别找行内部件。Home / End / PgUp /
+  PgDn 都是**移光标**（全瞬时；翻页之间留 `PAGE_OVERLAP` 行承接，PgUp 是 PgDn 的逆），
+  回车打开的就是看得见的那条
+- 主屏的首屏先攒后画：刷新后新内容没铺满视口就静默连取，攒够再一次上屏
+  （`FeedFlow._first_screen`；攒批期间引擎问到的高度由 `VirtualList.measure` 给——
+  与上屏后同一次折行，逐行同高）——有缓存时缓存留到那一刻才换，屏上只有一次干净的
+  替换。阅读屏不攒（标题与首批正文要先出来）。自动批的「加载更多…」只在用户贴着
+  底在等时才写（`FeedFlow._waiting_at_end`），手动 Ctrl+N 必写
+- 在途提示不等批间隔：引擎取一批前先调宿主的 `batch_pending`（主列表写状态行、
+  阅读屏挂尾行加载行），再等间隔——排在等间隔之后的话，滚到底先愣一秒多才有动静
+- 自动补货不给人手添乱，也不给对方站点添乱：相邻两批自动补货至少隔
+  `AUTO_BATCH_INTERVAL`（1.5 秒）——紧跟首载的第一批补货不等（首屏尽快出来），手动
+  Ctrl+N 与 `in_memory` 的 loader（翻页不发请求）也不受限；一批撞上 429（宿主用 `cooldown_for` 认：按 Retry-After，没有就固定
+  30 秒）不算失败——`rate_limited` 进冷却，状态行 / 尾行换成暂停提示，到点自动续上，
+  冷却中的 Ctrl+N 排到到点。换了 loader（刷新 / 换目标）用 `reset` 连冷却一起翻篇；
+  只换行集（`resume`）不清冷却
+- 阅读屏正文里别挂天生 0 高的部件（空正文走 `reading.body_markdown` 不出部件）：等布局
+  靠「子部件全都量到高度」判断做没做完
+- Header 副标题是全局的：主屏的状态行只经 `FeedFlow._set_status` 写（先记账、
+  只在前台时写），别的屏别在主屏被盖住时替它写
+- 两侧导航（站点 tab 条 / 信息流边栏）的重建只经 `_refresh_tabs` / `_refresh_sidebar`
+  排程（合并式调度在 `ui/coalesce`），谁都不直接调 `_render_*`：旧子项的摘除是异步
+  落地的，两条路交错挂载就撞 `DuplicateIds`（切站切流撞上抓取收尾，真机快操作可复现）
+- 阅读屏的滚动键全瞬时（声明在 `ReadingBody`；Textual 默认 Home / End 是 1 秒动画）。
+  End 贴底跟随：按过 End 之后新加载的楼层上屏，视口继续贴着底；用户自己再滚就不再跟
+- 阅读屏 ←/→ 换篇不清屏：旧内容压暗（`ReadingBody.switching`）留到新内容到手，经
+  `_replace_body` 一次换上（中间不留空帧）。在途时屏上是上一篇、字段里是下一篇——对
+  「正在读的这一篇」的动作（收藏 / 复制 / 打开 / 换已读 / 取链接 / 加载更多 / Enter）
+  一律先过 `_guard_switching`；正文部件不带 id（换的那一帧新旧并存）
 
 **注释与测试**
 
@@ -253,11 +295,13 @@ cli ──► commands ──► services ──► sources ──► core
 | `src/feedscope/ui/focus_nav.py` | 弹层的方向键焦点移动：与主屏同一套「方向键管焦点」的键位语言。 |
 | `src/feedscope/ui/labels.py` | 键位文案的 i18n 解析：类级 BINDINGS 的 description 存文案键，挂载时翻译。 |
 | `src/feedscope/ui/launch.py` | 打开链接 / 复制链接的屏级封装：主列表、收藏屏、阅读屏家族三处共用。 |
-| `src/feedscope/ui/layout.py` | 布局度量：列表屏与详情屏共用的可用宽度计算、各列宽度与 resize 防抖间隔。 |
-| `src/feedscope/ui/list_render.py` | 列表行的渲染件与光标导航件：行怎么画、光标怎么走。 |
+| `src/feedscope/ui/layout.py` | 布局度量：列表屏与详情屏共用的可用宽度计算、各列宽度、resize 防抖间隔与滚动加载判据。 |
+| `src/feedscope/ui/list_render.py` | 列表行的数据与渲染件：一行是什么、怎么画。 |
 | `src/feedscope/ui/markup.py` | markup 字面量化：把用户/第三方文本安全地拼进 Textual 的 markup 字符串。 |
+| `src/feedscope/ui/scroll_load.py` | 滚动加载协作者 ScrollLoad：主列表与阅读屏共用的「量几何 → 判定 → 取一批 → 连拉到铺满」。 |
 | `src/feedscope/ui/themes.py` | 主题加载器：ui/themes/ 下一个 TOML 一个主题，自动发现（镜像 core/i18n）。 |
-| `src/feedscope/ui/widgets.py` | 主屏的配套部件：站点 tab、信息流边栏项、列表视图；不认识任何屏（要屏做事就发消息）。 |
+| `src/feedscope/ui/virtual_list.py` | 虚拟列表：只画视口里那几行的条目列表，开销不随行数增长。 |
+| `src/feedscope/ui/widgets.py` | 列表与阅读屏的配套部件：站点 tab、信息流边栏项、主屏的列表视图、阅读屏正文容器。 |
 | `src/feedscope/ui/wrap.py` | 显示折行：UAX #14 中文场景的规范子集。 |
 
 **ui/screens/ — TUI 屏幕，按家族分文件**
@@ -271,8 +315,8 @@ cli ──► commands ──► services ──► sources ──► core
 | `src/feedscope/ui/screens/language.py` | 语言选择弹层：首启设置与日常修改（Ctrl+L）共用一屏。 |
 | `src/feedscope/ui/screens/links.py` | 正文链接选择器：阅读屏家族里纯键盘跟进链接的出口。 |
 | `src/feedscope/ui/screens/local_list.py` | 本地列表屏的共享骨架：数据全在本地内存的跨源条目列表（收藏屏 / 搜索屏）。 |
-| `src/feedscope/ui/screens/main.py` | 主屏叶子：compose 与样式、两侧导航的渲染、键位接线（取数上屏与续读位置在协作者）。 |
-| `src/feedscope/ui/screens/main_feed.py` | 主屏的取数上屏协作者 FeedFlow：刷新 / Ctrl+N / 整批上屏 / 重排，独占 loader、新计数与三列宽。 |
+| `src/feedscope/ui/screens/main.py` | 主屏（默认屏）：顶部站点 tab 条 + 左侧信息流边栏 + 单栏列表。 |
+| `src/feedscope/ui/screens/main_feed.py` | 主屏的取数上屏协作者 FeedFlow：刷新 / 加载更多（Ctrl+N 与滚动自动补货）/ 整批上屏 / 重排，独占 loader、新计数、三列宽与状态行文本。 |
 | `src/feedscope/ui/screens/main_resume.py` | 主屏的续读位置协作者 ResumeTracker：回到上次停下的源与流，抓取定稿时定位选中，退出时落盘。 |
 | `src/feedscope/ui/screens/main_nav.py` | 主屏继承链的导航层：三面板方向键导航与切站切流。 |
 | `src/feedscope/ui/screens/main_read.py` | 主屏继承链的行集层：行集映射、过滤、已读同步与未读导航。 |
@@ -302,9 +346,9 @@ cli ──► commands ──► services ──► sources ──► core
 | 目录 | 放什么 |
 |---|---|
 | `tests/`（根） | `conftest.py`（全树生效的环境隔离 fixture）与两个跨切面守卫：`test_architecture.py`、`test_i18n_no_hardcoded.py`。不再放别的测试文件 |
-| `tests/support/` | 跨模块共用的支撑件（不是测试）：`stubs.py` 桩源、`tabs.py` 通道页签替身、`http.py` HTTP 替身、`tui.py` Pilot 轮询、`env.py` 配置覆写 |
+| `tests/support/` | 跨模块共用的支撑件（不是测试）：`stubs.py` 桩源（含分页桩、短楼层 / 短评论的分页桩）、`tabs.py` 通道页签替身、`http.py` HTTP 替身、`tui.py` Pilot 轮询、`/` 过滤输入与读列表行的助手、`env.py` 配置覆写 |
 | `tests/core/` | 一个 core 模块一个文件（`test_source.py` = `core/source.py` 的守卫与契约，`test_loaders.py` = 加载器与聚合编排） |
 | `tests/sources/<id>/` | `test_parse.py` / `test_fetch.py` / `test_source.py` + `fixtures.py`（跨文件夹具） |
 | `tests/services/`、`tests/commands/` | 业务服务与子命令 |
-| `tests/ui/` | Pilot 驱动的屏与键位测试；子树共享 fixture 在 `tests/ui/conftest.py` |
+| `tests/ui/` | Pilot 驱动的屏与键位测试；子树共享 fixture 在 `tests/ui/conftest.py`。滚动加载分三层验：`test_scroll_load.py`（引擎，不起 TUI）/ `test_auto_fill.py`（主列表）/ `test_reading_fill.py`（阅读屏）；批间隔与限流冷却也是这三层。列表本体与翻页键：`test_virtual_list.py`（只装一个列表的最小壳）/ `test_list_paging.py`（主屏）；换篇与阅读屏滚动键：`test_reading_switch.py` |
 | `tests/scripts/` | `scripts/` 的导入冒烟 |

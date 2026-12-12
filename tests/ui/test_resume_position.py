@@ -13,15 +13,13 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from typing import ClassVar
 
-from textual.widgets import ListView
-
 from feedscope.core.loaders import DetailLoader, FeedLoader, StaticDetailLoader, StaticFeedLoader
 from feedscope.core.models import DetailDoc, FeedItem
 from feedscope.core.registry import _REGISTRY
 from feedscope.core.source import Source
 from feedscope.core.store import ReadState, state_path
 from feedscope.ui.app import FeedScopeApp
-from tests.support.tui import settle
+from tests.support.tui import main_list, settle
 
 _BASE_IDS = ("i0", "i1", "i2", "i3")
 
@@ -87,7 +85,7 @@ def _selected(app: FeedScopeApp) -> str | None:
 
 
 def _index(app: FeedScopeApp) -> int | None:
-    return app.main.query_one("#feed", ListView).index
+    return main_list(app).index
 
 
 _Act = Callable[..., Awaitable[None]]  # (app, pilot)：切站 / 切流后要用 pilot 等新流定稿

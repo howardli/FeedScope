@@ -38,6 +38,11 @@ _ACTION_GROUP: dict[str, str] = {
     "nav_enter": "nav", "nav_back": "nav", "back": "nav", "cancel": "nav",
     "pick_answer": "nav", "next_article": "nav", "prev_article": "nav",
     "next_answer": "nav", "prev_answer": "nav", "close": "nav",
+    # 列表里的光标移动与翻页（本地列表屏的控件键；主屏的经 nav_scroll 分派）
+    "cursor_up": "nav", "cursor_down": "nav", "cursor_home": "nav", "cursor_end": "nav",
+    "cursor_page_up": "nav", "cursor_page_down": "nav", "select_cursor": "nav",
+    'screen.nav_scroll("home")': "nav", 'screen.nav_scroll("end")': "nav",
+    'screen.nav_scroll("pageup")': "nav", 'screen.nav_scroll("pagedown")': "nav",
     # 内容：取数与外带
     "refresh": "content", "more": "content", "open_browser": "content",
     "copy_link": "content", "title_filter": "content", "links": "content",

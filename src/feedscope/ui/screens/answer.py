@@ -4,8 +4,8 @@
 评论按需抓取：进这一屏才调问题 loader 的 open_comments（用户不进就不花
 一次请求）；正文秒显（数据已在问题 loader 的 doc 里），评论异步补上。
 评论层与问题层共享页签：评论 loader 的 close() 只收评论区，不关底座。
-翻页动线 / 尾行状态机 / ←/→ 换楼层的机械件在 PagedReadingScreen，本屏
-只剩首载编排（评论按需）与整屏渲染。
+翻页动线 / 尾行状态机 / ←/→ 换楼层（旧内容到新内容可画才换，中间不留空帧）
+的机械件在 PagedReadingScreen，本屏只剩首载编排（评论按需）与整屏渲染。
 """
 
 from __future__ import annotations
@@ -15,9 +15,8 @@ from typing import ClassVar
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
 from textual.widget import Widget
-from textual.widgets import Footer, Header, Label, Markdown, Static
+from textual.widgets import Footer, Header, Label, Static
 
 from feedscope.core.i18n import t
 from feedscope.core.loaders import CommentLoader, DetailLoader
@@ -28,10 +27,12 @@ from feedscope.ui.markup import escape
 from feedscope.ui.screens.reading import (
     READING_CSS,
     PagedReadingScreen,
+    body_markdown,
     dim_line,
     divider,
     floor_head,
 )
+from feedscope.ui.widgets import ReadingBody
 from feedscope.ui.wrap import wrap_markdown
 
 logger = getLogger(__name__)
@@ -40,13 +41,13 @@ logger = getLogger(__name__)
 class AnswerScreen(PagedReadingScreen):
     """单条回答全文 + 它的评论区（评论此刻才请求）。
 
-    Esc 返回问题屏（阅读位置不变）；Ctrl+N 加载更多评论（评论多时一层层翻）；
-    ←/→ 在已加载的回答间换（要更多回答回问题屏按 Ctrl+N）。
+    Esc 返回问题屏（阅读位置不变）；评论滚近底部自动加载（Ctrl+N 立即加载）；
+    ←/→ 在已加载的回答间换（要更多回答回问题屏往下读）。
     """
 
     BINDINGS: ClassVar[Bindings] = [
-        # 键位全部非打印键（输入法免疫）：↑/↓ 滚动走焦点容器（VerticalScroll）
-        # 原生键，无需声明。标签是占位（空串）：__init__ 按源词汇表换成
+        # 键位全部非打印键（输入法免疫）：↑/↓ / 翻页的滚动键声明在正文容器
+        # （ReadingBody）。标签是占位（空串）：__init__ 按源词汇表换成
         # 「更多{评论词}/下一{楼层词}」（知乎渲染与本列表逐字相同）；
         # Esc 返回继承自 ReadingScreen、ctrl+n/ctrl+o 继承自 PagedReadingScreen
         # （ctrl+n 的描述由 _relabel_bindings 换成楼层词）。页脚只留
@@ -74,7 +75,7 @@ class AnswerScreen(PagedReadingScreen):
         self.index = index
         self.loader: CommentLoader | None = None  # 评论 loader（契约见 core.loaders.CommentLoader）
         # 词汇表归源：本屏两层各有单位词——楼层（←/→ 切换的对象，知乎「回答」、
-        # HN「评论」）与评论（Ctrl+N 翻的对象，知乎「评论」、HN「回复」）；键位
+        # HN「评论」）与评论（滚动加载的对象，知乎「评论」、HN「回复」）；键位
         # 文案随词换（类级 BINDINGS 是占位，知乎渲染与内置文案逐字相同）
         self._floor_unit = source.detail_unit
         self._relabel_bindings(
@@ -93,16 +94,16 @@ class AnswerScreen(PagedReadingScreen):
 
     @property
     def _unit(self) -> str:
-        """Ctrl+N 翻页对象的单位词（评论词，源词汇表直读，与问题屏对称）。"""
+        """翻页对象（评论）的单位词（源词汇表直读，与问题屏对称）。"""
         return self.source.comment_unit
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield VerticalScroll(id="answer-body-scroll")
+        yield ReadingBody(id="answer-body-scroll")  # 滚动 / 改尺寸上报（补货触发源）
         yield Footer()
 
-    def _body_scroll(self) -> VerticalScroll:
-        return self.query_one("#answer-body-scroll", VerticalScroll)
+    def _body_scroll(self) -> ReadingBody:
+        return self.query_one("#answer-body-scroll", ReadingBody)
 
     async def _mount_body(self) -> None:
         self._body_scroll().focus()
@@ -110,7 +111,9 @@ class AnswerScreen(PagedReadingScreen):
 
     async def _start_comments(self) -> None:
         """「渲染回答 + 记宽 + 评论 worker」三连：首挂与换楼层同一条路
-        （单次 mount = 单次布局；评论请求晚一拍，占位见 _render_doc）。"""
+        （单次 mount = 单次布局；评论请求晚一拍，占位见 _render_doc）。
+        评论 loader 落地、首批上屏之前不量几何（_settled，见 PagedReadingScreen）。"""
+        self._settled = False
         await self._render_doc()
         self._render_done()
         self.run_worker(self._load_comments(), group="comments", exclusive=True)
@@ -138,21 +141,18 @@ class AnswerScreen(PagedReadingScreen):
     async def _render_doc(self) -> None:
         """整个回答详情上屏（单次 mount = 单次布局）；评论未到先占位。"""
         ans = self._answer
-        body = self._body_scroll()
+        # 正文部件不带 id（换楼层时新旧内容同帧并存，见 PagedReadingScreen._replace_body
+        # 与 DetailScreen._render_doc 的说明）；留 id 的只有状态行 #cm-loading
         title = Static(
             escape(t("read.answer_title", author=ans.author, unit=self._floor_unit)),
-            id="answer-title",
             classes="read-title",
         )
         widgets: list[Widget] = [title]
         meta = " · ".join(x for x in (ans.votes, ans.comment_count, ans.time) if x)
         if meta:
-            widgets.append(
-                Static(f"[dim]{escape(meta)}[/dim]", id="answer-meta", classes="read-meta")
-            )
-        widgets.append(
-            Markdown(wrap_markdown(ans.content_md, self._md_width()), id="answer-content",
-                     classes="read-main")
+            widgets.append(Static(f"[dim]{escape(meta)}[/dim]", classes="read-meta"))
+        widgets.extend(
+            body_markdown(wrap_markdown(ans.content_md, self._md_width()), classes="read-main")
         )
         widgets.extend([divider(), Static(f"[b]{self._unit}[/b]", classes="comments-header")])
         if self.loader is not None:
@@ -165,15 +165,7 @@ class AnswerScreen(PagedReadingScreen):
                 widgets.append(
                     dim_line(t("read.none", unit=self._unit), classes="tail-line tail-empty")
                 )
-            if self._exhausted:
-                widgets.append(
-                    dim_line(
-                        t("read.no_more", unit=self._unit), classes="tail-line tail-eof"
-                    )
-                )
-            else:
-                self._hint = self._hint_widget()
-                widgets.append(self._hint)
+            widgets.extend(self._tail_widgets())  # 冷却中 / 到头 / 加载预告，见基类
         elif self._comments_error is not None:
             # 首载失败：保留失败态与 Ctrl+N 重试入口（错误行本身已说明动线）
             widgets.append(
@@ -186,7 +178,7 @@ class AnswerScreen(PagedReadingScreen):
             widgets.append(Label(t("read.unit_loading", unit=self._unit), id="cm-loading"))
             self._hint = self._hint_widget()
             widgets.append(self._hint)
-        await body.mount(*widgets)
+        await self._replace_body(widgets)
 
     def _comment_floor(self, c: Comment) -> list[Widget]:
         """一条顶层评论的楼层部件（头部 + 内容 + 缩进的子回复）。"""
@@ -199,17 +191,14 @@ class AnswerScreen(PagedReadingScreen):
                 (c.votes, c.time),
                 classes="floor-head",
             ),
-            Markdown(wrap_markdown(c.content_md, self._md_width()), classes="floor-body"),
+            *body_markdown(wrap_markdown(c.content_md, self._md_width()), classes="floor-body"),
         ]
         for r in c.replies:
+            widgets.append(floor_head("", r.author, (r.votes, r.time), classes="floor-head sub"))
             widgets.extend(
-                [
-                    floor_head("", r.author, (r.votes, r.time), classes="floor-head sub"),
-                    Markdown(
-                        wrap_markdown(r.content_md, self._md_width(3)),
-                        classes="floor-body sub",
-                    ),
-                ]
+                body_markdown(
+                    wrap_markdown(r.content_md, self._md_width(3)), classes="floor-body sub"
+                )
             )
         return widgets
 
@@ -249,6 +238,7 @@ class AnswerScreen(PagedReadingScreen):
             await self._mount_tail()
         else:
             await self._mount_empty_tail()
+        await self._page_settled()  # 没铺满视口就接着拉，直到铺满 / 到头
 
     async def _mount_empty_tail(self) -> None:
         """首批为空的空态尾行：「（没有X）」+ EOF 标记或重试预告。"""
@@ -256,12 +246,8 @@ class AnswerScreen(PagedReadingScreen):
         tail: list[Widget] = [
             dim_line(t("read.none", unit=self._unit), classes="tail-line tail-empty")
         ]
-        if self._exhausted:
-            tail.append(dim_line(t("read.no_more", unit=self._unit), classes="tail-line tail-eof"))
-        else:
-            # 首批拉空但没到头（网慢）：不判死，尾行保留 Ctrl+N 重试预告
-            self._hint = self._hint_widget()
-            tail.append(self._hint)
+        # 首批拉空但没到头（网慢）：不判死，尾行保留 Ctrl+N 重试预告
+        tail.extend(self._tail_widgets())
         await self._body_scroll().mount(*tail)
 
     async def _mount_batch(self, comments: list[Comment]) -> None:
@@ -292,7 +278,7 @@ class AnswerScreen(PagedReadingScreen):
         await self._retarget(-1)
 
     def _next_target(self, delta: int) -> int | None:
-        """同问题内相邻楼层（更多楼层回问题屏按 Ctrl+N 加载）。"""
+        """同问题内相邻楼层（更多楼层回问题屏往下读，那里会自动加载）。"""
         nxt = self.index + delta
         return nxt if 0 <= nxt < len(self.qloader.doc.answers) else None
 

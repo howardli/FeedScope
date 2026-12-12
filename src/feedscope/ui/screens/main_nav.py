@@ -74,8 +74,8 @@ class MainNavScreen(MainSetupScreen):
         self.resume.drop()  # 续读目标属于上一个流：换站后不再适用
         self.source_idx = target
         self._restore_feed_idx()  # 回到该站上次的信息流
-        await self._render_source_tabs()  # 高亮跟随（键盘/点击都走这里）
-        await self._render_feed_sidebar()
+        self._refresh_tabs()  # 高亮跟随（键盘/点击都走这里）
+        self._refresh_sidebar()
         if self._pane != Pane.TABS:
             self._enter_pane(Pane.SIDEBAR)  # 切站落边栏：先挑流再回列表（源栏态连切不被拽走）
         self.action_refresh()
@@ -110,7 +110,7 @@ class MainNavScreen(MainSetupScreen):
         self.resume.drop()  # 续读目标属于上一个流：换流后不再适用
         self.feed_idx = idx
         self._feed_memory[self.current_source.source_id] = idx  # 切站回来还在这个板块
-        await self._render_feed_sidebar()  # 高亮跟随（←/→ /点击都走这里）
+        self._refresh_sidebar()  # 高亮跟随（←/→ /点击都走这里）
         self.action_refresh()
 
     # ---- 方向键分派 ----
@@ -229,19 +229,20 @@ class MainNavScreen(MainSetupScreen):
         if self._pane != Pane.LIST:
             self._enter_pane(Pane.LIST)
 
-    async def action_nav_scroll(self, key: str) -> None:
-        """home/end/pageup/pagedown：列表视口滚动，只在列表态生效——键盘
-        在边栏/源栏时去滚一个看不见的列表，违反「焦点在哪键就作用在哪」。
-        """
+    def action_nav_scroll(self, key: str) -> None:
+        """home/end/pageup/pagedown：列表里移光标（到头 / 到尾 / 翻一页），只在列表态
+        生效——键盘在边栏/源栏时去翻一个看不见的列表，违反「焦点在哪键就作用在哪」。
+
+        是移光标不是只滚视口：翻完页光标就落在新一页上，看得见、回车打开的就是
+        看见的这条（只滚视口的话光标留在屏外，回车打开一条看不见的）。与 ↑/↓
+        同样算「用户自己动了选中」，续读目标不再适用。"""
         if self._pane != Pane.LIST:
             return
+        self.resume.drop()
         view = self.query_one("#feed", FeedListView)
-        fn = {
-            "home": view.action_scroll_home,
-            "end": view.action_scroll_end,
-            "pageup": view.action_page_up,
-            "pagedown": view.action_page_down,
-        }[key]
-        maybe = fn()  # 新版 Textual 的滚动动作返回 AwaitComplete，可等可不等
-        if maybe is not None and hasattr(maybe, "__await__"):
-            await maybe
+        {
+            "home": view.action_cursor_home,
+            "end": view.action_cursor_end,
+            "pageup": view.action_cursor_page_up,
+            "pagedown": view.action_cursor_page_down,
+        }[key]()

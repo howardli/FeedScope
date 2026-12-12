@@ -3,7 +3,7 @@
 主屏继承链四层（各层一职，状态归属见 ui/screens/__init__.py）：
 MainSetupScreen（启用集与当前位置）→ MainNavScreen（导航与切站切流）→
 MainReadScreen（行集、过滤与已读）→ MainScreen（本模块）。本层只做叶子
-才做得了的事：compose 与样式、两侧导航的渲染、空态提示、以及把键位接到
+才做得了的事：compose 与样式、两侧导航的重建排程、空态提示、以及把键位接到
 协作者和各屏上（Enter 动线、收藏 / 搜索 / 主题 / 帮助、Ctrl+N、账号）。
 取数上屏的机械件在 main_feed.FeedFlow，续读位置在 main_resume.ResumeTracker。
 
@@ -23,7 +23,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.widget import Widget
-from textual.widgets import Footer, Header, Label, ListView, Static
+from textual.widgets import Footer, Header, Label, Static
 
 from feedscope.core.i18n import t
 from feedscope.core.models import FeedItem
@@ -32,7 +32,6 @@ from feedscope.ui import Bindings, feedback
 from feedscope.ui.coalesce import CoalescedScheduler
 from feedscope.ui.labels import retranslate_bindings
 from feedscope.ui.launch import copy_link, open_link
-from feedscope.ui.list_render import LIST_ROW_CSS, step_to
 from feedscope.ui.markup import escape
 from feedscope.ui.screens.detail import DetailScreen
 from feedscope.ui.screens.favorites import FavoritesScreen
@@ -42,13 +41,15 @@ from feedscope.ui.screens.main_read import MainReadScreen
 from feedscope.ui.screens.main_resume import ResumeTracker
 from feedscope.ui.screens.search import SearchScreen
 from feedscope.ui.screens.theme import pick_theme
+from feedscope.ui.virtual_list import VirtualList
 from feedscope.ui.widgets import (
-    FeedListResized,
     FeedListView,
     FeedNavItem,
     FeedNavPressed,
     SourceTab,
     SourceTabPressed,
+    ViewResized,
+    ViewScrolled,
 )
 
 _CJK_HINT_INTERVAL = 30.0  # 中文输入指路提示的节流间隔：连打中文只提示一次，不刷屏
@@ -60,8 +61,8 @@ class MainScreen(MainReadScreen):
     """站点 tab 条 + 信息流边栏 + 条目列表；渲染与键位接线。
 
     继承链：MainSetupScreen（启用集与当前位置）→ MainNavScreen（导航）→
-    MainReadScreen（行集与已读/过滤）→ 本类。本层自己的状态只有两个：
-    边栏刷新的合并式调度器、输入法提示的节流时间戳。
+    MainReadScreen（行集与已读/过滤）→ 本类。本层自己的状态只有三个：
+    两侧导航各自的合并式调度器、输入法提示的节流时间戳。
     """
 
     # 导航键位（方向键六件）声明在 MainNavScreen、已读/过滤键位在
@@ -89,9 +90,10 @@ class MainScreen(MainReadScreen):
     # 用 DEFAULT_CSS 而非 CSS：Textual 8.x 的默认屏创建路径不装载 Screen.CSS
     # （只有 push/switch 路径装载），自定义默认屏的 CSS 会被静默丢弃；DEFAULT_CSS
     # 随挂件类注册、不依赖装载路径。本屏选择器与 App/其他屏零冲突，低优先级无害。
-    # 列表行的样式与收藏屏共享（见 list_render.LIST_ROW_CSS），这里只留本屏私有
-    DEFAULT_CSS = LIST_ROW_CSS + """
-    #feed.pane-aside > ListItem.-highlight .item-mark { color: $primary; }
+    # 列表行的样式在列表控件自己身上（VirtualList.DEFAULT_CSS），这里只留本屏私有：
+    # #feed.pane-aside = 焦点在边栏/源栏时列表不染聚焦底色（光标行的隐去见 VirtualList）
+    DEFAULT_CSS = """
+    #feed.pane-aside { background-tint: $foreground 0%; }
 
     /* 顶部站点 tab 条：active 仿编辑器打开中的文件 tab（加粗下划线），其余降灰 */
     #source-tabs { height: 1; background: $surface; padding: 0 1; }
@@ -112,15 +114,6 @@ class MainScreen(MainReadScreen):
     #source-tabs.pane-focus .source-tab-active { background: $primary; }
     #feed-nav.pane-focus .feed-nav-active { background: $primary; }
 
-    /* 非列表态的列表（pane-aside）：焦点标记只在聚焦区域亮一处——列表光标
-       整体隐去（选中位仍记在 index 上，回列表即恢复原位），不留第二个记号 */
-    #feed.pane-aside { background-tint: $foreground 0%; }
-    #feed.pane-aside > ListItem.-highlight {
-        background: transparent;
-        color: $foreground;
-        text-style: none;
-    }
-
     #empty-hint { display: none; padding: 1 2; }
     """
 
@@ -129,7 +122,11 @@ class MainScreen(MainReadScreen):
         # 协作者（取数上屏、续读位置）：要用到全链成员，所以在叶子组装
         self.flow = FeedFlow(self)
         self.resume = ResumeTracker(self)
-        # 边栏刷新的合并式调度器（见 _refresh_sidebar；alive 守卫 = 收尾期不排程）
+        # 两侧导航的重建各归一个合并式调度器（见 _refresh_tabs / _refresh_sidebar；
+        # alive 守卫 = 收尾期不排程）
+        self._tabs_sched = CoalescedScheduler(
+            self, self._render_source_tabs, group="tabs", alive=lambda: self.is_running
+        )
         self._sidebar_sched = CoalescedScheduler(
             self, self._render_feed_sidebar, group="sidebar", alive=lambda: self.is_running
         )
@@ -150,16 +147,30 @@ class MainScreen(MainReadScreen):
         # 切换），列表是页脚的数据源之一，控件不翻译页脚就露原始键名
         retranslate_bindings(self)
         retranslate_bindings(self.query_one("#feed", FeedListView))
-        self.query_one("#feed", ListView).focus()
+        self.query_one("#feed", FeedListView).focus()
+        # 状态行的归属守卫（见 _keep_status）：主屏在前台时 Header 副标题只能是
+        # FeedFlow 记的那句。App 的 sub_title 是全局的，别的屏退场时会把它恢复
+        # 成「进屏前的那句」——盖在上面期间主屏的状态行可能已经变了
+        self.watch(self.app, "sub_title", self._keep_status)
         self.run_worker(self._start())  # 启动序列（首启引导 + 初始渲染）在 MainSetupScreen
+
+    def _keep_status(self) -> None:
+        """app.sub_title 变了：主屏在前台且与记账的不一致就写回（sync_status 自己比对）。
+
+        主屏不在前台时什么都不做——那是详情屏自己的标题。"""
+        self.flow.sync_status()
+
+    def on_screen_resume(self) -> None:
+        """回到前台（详情 / 弹层退场）：写回记账的状态行，并看一眼要不要补货——
+        在详情屏里 ←/→ 换篇会把主屏选中推到底部，F4 下读过的行也被摘掉了。"""
+        self.flow.sync_status()
+        self.flow.fill.request(prefetch=True)
 
     # ---- 顶部 tab 条 / 左侧信息流边栏（点击与键盘共用同一条动作路径）----
 
     async def _render_source_tabs(self) -> None:
-        """按注册表重建顶部站点 tab 条，高亮当前源。
-
-        重建必须先等旧子项摘除（remove_children 的删除是异步落地的），否则
-        新子项带着重复 id 挂载会触发 DuplicateIds。
+        """按注册表重建顶部站点 tab 条，高亮当前源。只经 _refresh_tabs 排程：
+        旧子项的摘除是异步落地的，两次重建交错就会带着重复 id 挂载（DuplicateIds）。
         """
         tabs = self.query_one("#source-tabs", Horizontal)
         await tabs.remove_children()
@@ -167,7 +178,8 @@ class MainScreen(MainReadScreen):
             await tabs.mount(SourceTab(idx, source.label_text, active=(idx == self.source_idx)))
 
     async def _render_feed_sidebar(self) -> None:
-        """按当前源重建左侧信息流边栏（含未读角标），高亮当前流（←/→ 依序切换）。"""
+        """按当前源重建左侧信息流边栏（含未读角标），高亮当前流（←/→ 依序切换）。
+        只经 _refresh_sidebar 排程：直接 await 它会和排程中的重建交错挂载。"""
         nav = self.query_one("#feed-nav", Vertical)
         await nav.remove_children()
         items: list[Widget] = []
@@ -189,10 +201,15 @@ class MainScreen(MainReadScreen):
             items.append(Static(f"[dim]{escape(hint)}[/dim]"))
         await nav.mount(*items)
 
-    def _refresh_sidebar(self) -> None:
-        """边栏角标随未读数变化重建（抓取后/读到一条/清仓后调用；几项重建无压力）。
+    def _refresh_tabs(self) -> None:
+        """请求重建站点 tab 条（切站 / 启用集变化 / 启动）。合并式调度收口在
+        ui.coalesce：在途时再请求只标脏，跑完再来一轮——高亮永远跟到最新。"""
+        self._tabs_sched.trigger()
 
-        合并式调度收口在 ui.coalesce（busy/dirty + 重跑循环的机理说明在彼）。"""
+    def _refresh_sidebar(self) -> None:
+        """请求重建信息流边栏：切站切流（高亮跟随）、抓取后 / 读到一条 / 清仓后
+        （角标随未读数）、启用集变化。合并式调度收口在 ui.coalesce（busy/dirty +
+        重跑循环的机理说明在彼）——谁都不直接调 _render_feed_sidebar，重建永不交错。"""
         self._sidebar_sched.trigger()
 
     async def on_source_tab_pressed(self, event: SourceTabPressed) -> None:
@@ -201,11 +218,15 @@ class MainScreen(MainReadScreen):
     async def on_feed_nav_pressed(self, event: FeedNavPressed) -> None:
         await self.action_select_feed(event.idx)
 
-    def on_feed_list_resized(self, event: FeedListResized) -> None:
-        """列表视口改宽（防抖在控件里）：按新宽度重排标题折行；空列表重排是空转。
-        走独立组（同 _sync_after_read 的组语义），不与在途刷新互相取消。"""
-        if self.items:
-            self.run_worker(self.flow.rebuild_rows(), group="rebuild", exclusive=True)
+    def on_view_resized(self, event: ViewResized) -> None:
+        """列表视口改了尺寸（防抖在控件里）：行已由列表按新宽重折（顶上那一行留在
+        顶上），这里只看补不补货——折行变少的行、变高的视口，都可能让内容不够铺满。"""
+        self.flow.fill.request()
+
+    def on_view_scrolled(self, event: ViewScrolled) -> None:
+        """列表滚动了（滚轮 / 翻页键 / ↓ 把光标移出视口）：底边进了预取区就取下一批。
+        处理器与阅读屏同名——两边的滚动容器发的是同一对消息（见 ui/widgets.py）。"""
+        self.flow.fill.request(prefetch=True)
 
     # 行集 _shown 与过滤空态 _empty_hint 在 MainReadScreen（行集族）
 
@@ -269,10 +290,13 @@ class MainScreen(MainReadScreen):
         open_link(self, item.url)
 
     def action_more(self) -> None:
+        """Ctrl+N：手动再取一批。列表平时自己补货（首批铺满视口、滚动接近底部预取，
+        见 ui/scroll_load.ScrollLoad），这个键留作手动出口：自动补货失败 / 拉空后停手了，
+        按它重试；到头了按它给一声「没有更多了」。"""
         if self.flow.loader is None:
             feedback.info(self, t("main.toast_nothing_to_load"))  # 失败/空态下按 Ctrl+N 也绝不无声
             return
-        self.run_worker(self.flow.load_more(), group="more", exclusive=True)
+        self.flow.fill.manual()
 
     # ---- 账号：Ctrl+U（动线在 ui/account.AccountFlow）----
 
@@ -313,13 +337,8 @@ class MainScreen(MainReadScreen):
         return self._step_item(delta, unread_only=True)
 
     def _step_item(self, delta: int, *, unread_only: bool) -> FeedItem | None:
-        view = self.query_one("#feed", ListView)
-        shown = self._shown()
-        if not shown or view.index is None:
-            return None
-        target = step_to(
-            view,
-            shown,
+        view = self.query_one("#feed", FeedListView)
+        target = view.step_to(
             delta,
             readable=self._opens_detail,
             is_read=lambda it: self._tui.state.is_read(it.source, it.id),
@@ -331,8 +350,8 @@ class MainScreen(MainReadScreen):
             self._mark_read(target)
         return target
 
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        if event.list_view.id != "feed":  # 只认主列表：楼层选择弹层等也会发同名事件
+    def on_virtual_list_selected(self, event: VirtualList.Selected) -> None:
+        if event.control.id != "feed":  # 只认主列表：别的列表也会发同名消息
             return
         item = self.current_item()
         if item is None:
@@ -372,18 +391,18 @@ class MainScreen(MainReadScreen):
 
     # ---- 续读位置：退出时记下源 / 流 / 选中条目，下次启动回到这里 ----
 
-    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+    def on_virtual_list_highlighted(self, event: VirtualList.Highlighted) -> None:
         """选中项变了：把它的条目 id 镜像到 _cursor_id（续读位置退出时要读）。
 
-        列表的 index 是响应式属性，程序的 / 键盘的 / 鼠标点击的选中变化都会发
-        这个事件——退出时列表已不在树上，位置只能在列表还在时记在普通属性里。
-        事件是异步的，取的是处理时刻的 index：列表重画期间的中间事件（clear
-        置空再落回第一条）都按最终状态算，留下一份与屏上一致的镜像。"""
-        if event.list_view.id != "feed":  # 只认主列表：楼层选择弹层等也会发同名事件
+        程序的 / 键盘的 / 鼠标点击的选中变化、行集在光标脚下换过，都会发这个
+        消息——退出时列表已不在树上，位置只能在列表还在时记在普通属性里。消息是
+        异步的，取的是处理时刻的光标：重画期间的中间消息都按最终状态算，留下一份
+        与屏上一致的镜像。"""
+        if event.control.id != "feed":  # 只认主列表：别的列表也会发同名消息
             return
-        idx = event.list_view.index
-        shown = self._shown()
-        self.resume.cursor_id = shown[idx].id if idx is not None and 0 <= idx < len(shown) else ""
+        self.resume.cursor_id = (current.id if (current := event.control.current) else "")
+        # 光标移动也看一眼补货：铺不满的列表滚不动，↓ 走到底不会再有滚动事件
+        self.flow.fill.request()
 
     # ---- 清理 ----
 

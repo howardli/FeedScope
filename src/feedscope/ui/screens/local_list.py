@@ -1,10 +1,10 @@
 """本地列表屏的共享骨架：数据全在本地内存的跨源条目列表（收藏屏 / 搜索屏）。
 
-两张屏是同一台机器——分页挂载、改宽防抖重排、退回时重建、行首已读圆点、
-Enter 进详情或跳浏览器、←/→ 换篇与 ]/[ 换未读、Ctrl+N 放量、/ 标题过滤。
-此前是两份平行实现，并已开始漂移（收藏屏标已读后就地刷圆点、搜索屏要等
-退回才刷；重建一个走合并式调度、一个走 exclusive worker）。机械件全部收在
-这里，子类只剩「数据从哪来、空态与状态行写什么、屏上还有什么控件」：
+两张屏是同一台机器——换行集、退回时重建、行首已读圆点、Enter 进详情或跳浏览器、
+←/→ 换篇与 ]/[ 换未读、/ 标题过滤。此前是两份平行实现，并已开始漂移（收藏屏标
+已读后就地刷圆点、搜索屏要等退回才刷；重建一个走合并式调度、一个走 exclusive
+worker）。机械件全部收在这里，子类只剩「数据从哪来、空态与状态行写什么、屏上还有
+什么控件」：
 
     LIST_ID / EMPTY_ID              列表与空态提示控件的 id（compose 里要有）
     _rows()                         全量行集原料（收藏时间序 / 搜索命中序）
@@ -12,8 +12,10 @@ Enter 进详情或跳浏览器、←/→ 换篇与 ]/[ 换未读、Ctrl+N 放量
     _empty_text() / _status_text()  两段文案
     _data_ready()                   数据就位才重建（搜索屏的条目表是异步读的）
 
-行↔条目的唯一映射：_shown()（全量，或 / 过滤后的子集）与 _mounted()（_shown
-的已挂载前缀）。寻址一律走它们，别处不留第二份行集。
+行↔条目的唯一映射是列表自己（ui/virtual_list.VirtualList）：行集（_rows()，或 /
+过滤后的子集）经 make_rows 一次全量进列表——行是数据不是部件，几千条也只是一次
+折行，不必分页（从前 ListView 不虚拟化，才有 Ctrl+N 逐页放量）。寻址一律问列表
+（current / step_to / jump_unread / mark_item），别处不留第二份下标。
 """
 
 from __future__ import annotations
@@ -21,65 +23,39 @@ from __future__ import annotations
 from abc import abstractmethod
 from typing import TYPE_CHECKING, ClassVar
 
-from textual.events import Resize
 from textual.screen import Screen
-from textual.timer import Timer
-from textual.widgets import Label, ListItem, ListView
+from textual.widgets import Label
 
 from feedscope.core.i18n import t
 from feedscope.core.models import FeedItem
 from feedscope.core.registry import all_sources
 from feedscope.core.source import UNKNOWN_SOURCE, Source
 from feedscope.ui import feedback, tui_of
-from feedscope.ui.coalesce import CoalescedScheduler
 from feedscope.ui.dialogs import ask_title_filter
 from feedscope.ui.launch import copy_link, open_link
-from feedscope.ui.layout import (
-    META_COL_SPARE,
-    RESIZE_DEBOUNCE,
-    cross_source_tag,
-    cross_source_widths,
-    list_title_width,
-    time_col_width,
-)
-from feedscope.ui.list_render import (
-    MARK_UNREAD,
-    build_item,
-    jump_unread,
-    step_to,
-    update_row_mark,
-)
+from feedscope.ui.layout import cross_source_tag, cross_source_widths, time_col_width
+from feedscope.ui.list_render import Columns, Row, make_rows
 from feedscope.ui.screens.detail import DetailScreen
+from feedscope.ui.virtual_list import VirtualList
 
 if TYPE_CHECKING:
     from feedscope.ui.app import FeedScopeApp  # 运行时导入会与 app.py 成环
 
 
 class LocalListScreen(Screen[None]):
-    """本地列表屏基类：分页挂载 / 改宽重排 / 已读同步 / 换篇与未读导航的唯一实现。"""
+    """本地列表屏基类：换行集 / 已读同步 / 换篇与未读导航的唯一实现。"""
 
     LIST_ID: ClassVar[str] = ""  # 列表控件 id
     EMPTY_ID: ClassVar[str] = ""  # 空态提示控件 id（构造处 markup=False：会拼入用户过滤词）
-    PAGE: ClassVar[int] = 100  # 分页步长：ListView 没有虚拟化，几千条一次性挂载会冻结秒级
 
     def __init__(self) -> None:
         super().__init__()
         self._sources: dict[str, Source] = {}  # 全注册表（含已停用源），挂载时解析一次
-        self._shown_limit = self.PAGE  # 已挂载行数上限（Ctrl+N 逐页放量；重建时回 PAGE）
-        self._tag_w = 0  # 源名列宽（重建时算，Ctrl+N 追加行复用）
-        self._time_w = 0  # 时间列宽（同上）
-        self._score_width = 1 + META_COL_SPARE  # 元信息列宽（同上；首渲染前是占位值）
+        self._columns = Columns()  # 三列宽，按全量行集算（重建时刷新）
         # / 标题过滤（会话级，同主屏）：None = 未过滤。行集走 _shown()，
         # _rows() 保持全量（快照 / 计数 / 同步主屏都不受影响）
         self._filter: str | None = None
         self._prev_sub_title: str | None = None  # 退屏恢复（同 ReadingScreen）
-        self._last_width = 0
-        self._resize_timer: Timer | None = None
-        # 整屏重建的合并式调度器（见 _rerender；机理说明在 ui.coalesce）。
-        # 独立组：不与 / 过滤问答等同屏的其他 worker 互相取消
-        self._rebuild_sched = CoalescedScheduler(
-            self, self._rebuild, group="rebuild", alive=lambda: self.is_running
-        )
 
     @property
     def _tui(self) -> FeedScopeApp:
@@ -92,7 +68,7 @@ class LocalListScreen(Screen[None]):
     def _rows(self) -> list[FeedItem]:
         """全量行集原料（行序即列表序）。"""
 
-    async def _reload(self) -> None:
+    def _reload(self) -> None:
         """每次重建前重取数据（数据会变的屏覆写；默认无事可做）。"""
 
     @abstractmethod
@@ -100,8 +76,8 @@ class LocalListScreen(Screen[None]):
         """空态提示文案（纯文本出口）。"""
 
     @abstractmethod
-    def _status_text(self, total: int, mounted: int) -> str:
-        """Header 副标题（状态行）：total = 行集总数，mounted = 已挂载条数。"""
+    def _status_text(self, total: int) -> str:
+        """Header 副标题（状态行）：total = 行集条数（全量都在屏上）。"""
 
     def _data_ready(self) -> bool:
         """数据就位才值得重建；异步装数据的屏覆写。"""
@@ -113,21 +89,17 @@ class LocalListScreen(Screen[None]):
         self._sources = {s.source_id: s for s in all_sources()}
         self._prev_sub_title = self.app.sub_title
 
-    # ---- 行集（行↔条目的唯一映射；寻址一律走这两个）----
+    # ---- 行集（行↔条目的唯一映射是列表；这里只管把原料做成行）----
 
     def _shown(self) -> list[FeedItem]:
-        """当前渲染的行集（/ 过滤态 = 标题匹配子集）。"""
+        """当前该进列表的行集（/ 过滤态 = 标题匹配子集）。"""
         rows = self._rows()
         if not self._filter:
             return rows
         return [it for it in rows if self._filter in it.title.lower()]
 
-    def _mounted(self) -> list[FeedItem]:
-        """已挂载进列表的行集 = _shown() 的前缀（分页逐步放量）。"""
-        return self._shown()[: self._shown_limit]
-
-    def _list_view(self) -> ListView:
-        return self.query_one(f"#{self.LIST_ID}", ListView)
+    def _list_view(self) -> VirtualList:
+        return self.query_one(f"#{self.LIST_ID}", VirtualList)
 
     def _empty_label(self) -> Label:
         return self.query_one(f"#{self.EMPTY_ID}", Label)
@@ -136,121 +108,72 @@ class LocalListScreen(Screen[None]):
         """条目自己的源；注册表里已不存在的（源下架）用占位源。"""
         return self._sources.get(it.source, UNKNOWN_SOURCE)
 
+    def _is_read(self, it: FeedItem) -> bool:
+        return self._tui.state.is_read(it.source, it.id)
+
+    def _is_unread(self, it: FeedItem) -> bool:
+        """未读是持久态：只在打开（或手动切回）时变。"""
+        return not self._is_read(it)
+
     def _current(self) -> FeedItem | None:
-        view = self._list_view()
-        mounted = self._mounted()
-        if not mounted or view.index is None or view.index >= len(mounted):
-            return None
-        return mounted[view.index]
+        return self._list_view().current
+
+    def make_rows(self, items: list[FeedItem]) -> list[Row]:
+        """条目 -> 行数据：源、源名列文本、已读态都按「各条目自己的源」算（跨源列表）。"""
+        return make_rows(
+            items,
+            self._source_of,
+            unread=self._is_unread,
+            tag=lambda it: cross_source_tag(it, self._sources),
+        )
+
+    def _measure(self, rows: list[FeedItem]) -> Columns:
+        """全量行集的三列宽（源名列 / 元信息列 / 时间列）。"""
+        tag, meta = cross_source_widths(rows, self._sources)
+        return Columns(meta=meta, tag=tag, time=time_col_width(rows))
 
     # ---- 渲染 ----
 
-    def _build_rows(self, items: list[FeedItem]) -> list[ListItem]:
-        width = list_title_width(
-            self._list_view().region.width,
-            self._score_width,
-            self._tag_w,
-            self._time_w,
-        )
-        return [
-            build_item(
-                it,
-                width,
-                self._score_width,
-                self._source_of(it),
-                self._row_mark(it),
-                tag=cross_source_tag(it, self._sources),
-                tag_width=self._tag_w,
-                time_width=self._time_w,
-            )
-            for it in items
-        ]
-
     def _rerender(self) -> None:
-        """请求一次整屏重建（resize / resume / 过滤变化共用入口）。
-
-        合并式调度收口在 ui.coalesce（在途时只标脏不并跑，跑完见脏自动再来
-        一轮——两个重建的 clear/extend 交错会把同一行挂两遍）。"""
+        """请求一次整屏重建（挂载 / resume / 过滤变化共用入口）。"""
         if not self._data_ready():
             self._update_status()
             return
-        self._rebuild_sched.trigger()
+        self._rebuild()
 
-    async def _rebuild(self) -> None:
-        """按当前数据重建列表（挂载 / ScreenResume / resize 后；保留选中位）。
+    def _rebuild(self) -> None:
+        """按当前数据重建列表（挂载 / ScreenResume / 过滤变化后；保留光标位）。
 
-        只挂第一页（防冻结，见 PAGE），其余 Ctrl+N 放量；列宽按全量行集算
-        （追加行不用重排）。"""
-        await self._reload()
+        同步完成（行不是部件，换行集没有挂一半的中间态）：两次重建不可能交错，
+        不需要再排队。"""
+        self._reload()
         view = self._list_view()
-        idx = view.index
-        self._shown_limit = self.PAGE
-        mounted = self._mounted()
-        await view.clear()
+        shown = self._shown()
+        self._columns = self._measure(self._rows())  # 列宽按全量行集算
+        view.set_rows(self.make_rows(shown), index=0 if view.index is None else view.index,
+                      columns=self._columns)
         empty = self._empty_label()
-        if mounted:
-            self._tag_w, self._score_width = cross_source_widths(self._rows(), self._sources)
-            self._time_w = time_col_width(self._rows())
-            await view.extend(self._build_rows(mounted))  # 单次挂载 = 单次布局
-            view.index = 0 if idx is None else min(idx, len(mounted) - 1)
+        if shown:
             empty.display = False
         else:
-            view.index = None
             empty.update(self._empty_text())  # 空态提示是纯文本出口（Label 构造处 markup=False）
             empty.display = True
         self._update_status()
 
     def _update_status(self) -> None:
-        self.app.sub_title = self._status_text(len(self._shown()), len(self._mounted()))
-
-    def action_more(self) -> None:
-        """Ctrl+N：挂载下一页（与主屏加载更多同键同义；数据全在本地，纯渲染放量）。"""
-        shown = self._shown()
-        if self._shown_limit >= len(shown):
-            feedback.info(self, t("main.toast_no_more"))
-            return
-        prev = self._shown_limit
-        self._shown_limit = min(prev + self.PAGE, len(shown))
-        self.run_worker(self._mount_batch(shown[prev : self._shown_limit]))
-
-    async def _mount_batch(self, batch: list[FeedItem]) -> None:
-        """追加一页行（单次挂载 = 单次布局）；期间整屏重建了就放弃迟到批。"""
-        view = self._list_view()
-        if not batch:
-            return
-        await view.extend(self._build_rows(batch))
-        self._update_status()
-        if view.children:
-            self._empty_label().display = False
+        self.app.sub_title = self._status_text(len(self._shown()))
 
     # ---- 生命周期 ----
 
     def on_screen_resume(self) -> None:
-        # 详情屏退回：已读圆点 / 在详情里取消的收藏都要反映。走 _rerender 的
-        # 合并式调度而非直 await：与 / 过滤等屏内触发共用一条串行道
+        # 详情屏退回：已读圆点 / 在详情里取消的收藏都要反映（收藏屏 _reload 重读快照）
         self._rerender()
 
     def on_unmount(self) -> None:
-        if self._resize_timer is not None:
-            self._resize_timer.stop()
         if self._prev_sub_title is not None:
             self.app.sub_title = self._prev_sub_title
 
-    def on_resize(self, event: Resize) -> None:
-        """改宽防抖重建（标题折行算术依赖宽度；首布局前 region 为 0，首个 Resize 自愈）。"""
-        if event.size.width in (self._last_width, 0):
-            self._last_width = event.size.width
-            return
-        self._last_width = event.size.width
-        if self._resize_timer is not None:
-            self._resize_timer.stop()
-        self._resize_timer = self.set_timer(RESIZE_DEBOUNCE, self._rerender)
-
     # ---- 已读（与主屏同语义；标记后同步主屏同一行）----
-
-    def _row_mark(self, it: FeedItem) -> str:
-        """行首圆点二态：未读 ●、已读空（未读是持久态，只在打开时消失）。"""
-        return "" if self._tui.state.is_read(it.source, it.id) else MARK_UNREAD
 
     def _mark_read(self, item: FeedItem) -> None:
         """打开即已读（Enter / Ctrl+O / ←→ 换篇）：本屏行圆点就地刷新，并同步主屏
@@ -261,9 +184,8 @@ class LocalListScreen(Screen[None]):
             main._sync_after_read(item)  # 含过滤态重画；不在主列表则 no-op
 
     def _update_row_mark(self, item: FeedItem) -> None:
-        """单行圆点就地重算（定位与置灰收口在 list_render.update_row_mark，主屏同名
-        方法同一条路；行集给已挂载的页——未挂载的页没有行可寻）。"""
-        update_row_mark(self._list_view(), self._mounted(), item, self._row_mark(item))
+        """单行圆点就地重算：列表按条目身份（source, id）寻址（主屏同名方法同一条路）。"""
+        self._list_view().mark_item(item, self._is_unread(item))
 
     # ---- 键位动作 ----
 
@@ -308,14 +230,8 @@ class LocalListScreen(Screen[None]):
         self._jump_unread(-1)
 
     def _jump_unread(self, delta: int) -> None:
-        """环扫到下一条未读（本体在 list_render.jump_unread，与主屏共用）。"""
-        state = self._tui.state
-        if not jump_unread(
-            self._list_view(),
-            self._mounted(),
-            lambda it: state.is_read(it.source, it.id),
-            delta,
-        ):
+        """环扫到下一条未读（本体在 VirtualList.jump_unread，与主屏共用）。"""
+        if not self._list_view().jump_unread(self._is_read, delta):
             feedback.info(self, t("main.no_unread"))
 
     def action_title_filter(self) -> None:
@@ -327,12 +243,10 @@ class LocalListScreen(Screen[None]):
         if new == self._filter:
             return
         self._filter = new
-        # 弹层关闭还会触发 on_screen_resume 重建：都走 _rerender 的合并式调度
-        # 串行，两路 clear/extend 交错会把同一行挂两遍
         self._rerender()
 
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        if event.list_view.id != self.LIST_ID:
+    def on_virtual_list_selected(self, event: VirtualList.Selected) -> None:
+        if event.control.id != self.LIST_ID:
             return
         item = self._current()
         if item is not None:
@@ -361,9 +275,8 @@ class LocalListScreen(Screen[None]):
     # ---- 详情屏 ←/→ 与 ]/[ 的供给端 ----
 
     def step_readable(self, delta: int) -> FeedItem | None:
-        """详情屏 ←/→ 的供给端（镜像主屏 step_readable_item）：沿已挂载行集推进到
-        下一条可进终端详情的条目（未挂载的页没有行可选），同步选中并计已读；
-        没有可读目标时返回 None。"""
+        """详情屏 ←/→ 的供给端（镜像主屏 step_readable_item）：沿行集推进到下一条
+        可进终端详情的条目，同步光标并计已读；没有可读目标时返回 None。"""
         return self._step(delta, unread_only=False)
 
     def step_unread(self, delta: int) -> FeedItem | None:
@@ -371,12 +284,10 @@ class LocalListScreen(Screen[None]):
         return self._step(delta, unread_only=True)
 
     def _step(self, delta: int, *, unread_only: bool) -> FeedItem | None:
-        target = step_to(
-            self._list_view(),
-            self._mounted(),
+        target = self._list_view().step_to(
             delta,
             readable=lambda it: self._source_of(it).opens_detail(it),
-            is_read=lambda it: self._tui.state.is_read(it.source, it.id),
+            is_read=self._is_read,
             unread_only=unread_only,
         )
         if target is not None:

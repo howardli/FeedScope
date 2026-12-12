@@ -11,10 +11,13 @@ import webbrowser
 import pytest
 
 from feedscope.core.registry import _REGISTRY
+from feedscope.ui import scroll_load
 from tests.support.stubs import (
     FailingSource,
     StubSource,
     StubSourceNoComments,
+    StubSourcePaged,
+    StubSourceShort,
     StubSourceTwo,
 )
 
@@ -30,6 +33,13 @@ def _swap_registry(*classes) -> None:
     _REGISTRY.update(saved)
 
 
+@pytest.fixture(autouse=True)
+def _fast_batches(monkeypatch):
+    """自动补货的批间隔调到近乎为零。真值 1.5 秒（ui/scroll_load.AUTO_BATCH_INTERVAL）
+    是给对方站点的礼数，连拉的用例等不起；间隔本体在 test_scroll_load.py 验。"""
+    monkeypatch.setattr(scroll_load, "AUTO_BATCH_INTERVAL", 0.01)
+
+
 @pytest.fixture()
 def stub_registry():
     """只留基础 stub 源。"""
@@ -40,6 +50,18 @@ def stub_registry():
 def failing_registry():
     """只留失败注入源：驱动各错误出口。"""
     yield from _swap_registry(FailingSource)
+
+
+@pytest.fixture()
+def paged_registry():
+    """只留分页 stub 源：首批铺满视口、后面还有一批——驱动 Ctrl+N 与滚动预取。"""
+    yield from _swap_registry(StubSourcePaged)
+
+
+@pytest.fixture()
+def short_registry():
+    """只留短楼层 / 短评论的分页 stub 源：阅读屏首批铺不满视口——驱动详情 / 评论层的滚动加载。"""
+    yield from _swap_registry(StubSourceShort)
 
 
 @pytest.fixture()

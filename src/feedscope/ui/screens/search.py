@@ -4,9 +4,8 @@
 快照），这里只是给它一个入口——输入即搜（纯本地、零请求），标题命中的排在
 正文命中的前面；↑↓ 选、Enter 进详情（跨源：按条目取源）、Esc 返回。
 
-分页挂载 / 改宽重排 / 已读同步 / 换篇的机械件在 LocalListScreen（收藏屏
-共用）；本屏只有搜索特有的三样：条目表的异步装载、输入即搜、输入框与结果
-列表之间的焦点往返。
+换行集 / 已读同步 / 换篇的机械件在 LocalListScreen（收藏屏共用）；本屏只有
+搜索特有的三样：条目表的异步装载、输入即搜、输入框与结果列表之间的焦点往返。
 """
 
 from __future__ import annotations
@@ -22,11 +21,10 @@ from feedscope.core import search
 from feedscope.core.i18n import t
 from feedscope.core.models import FeedItem
 from feedscope.ui import Bindings
-from feedscope.ui.focus_nav import FocusNavListView
 from feedscope.ui.labels import retranslate_bindings
-from feedscope.ui.list_render import LIST_ROW_CSS
 from feedscope.ui.screens.help import push_help
 from feedscope.ui.screens.local_list import LocalListScreen
+from feedscope.ui.virtual_list import VirtualList
 
 
 class _SearchInput(Input):
@@ -35,7 +33,7 @@ class _SearchInput(Input):
     BINDINGS: ClassVar[Bindings] = [Binding("down", "screen.focus_results", show=False)]
 
 
-class _ResultListView(FocusNavListView):
+class _ResultListView(VirtualList):
     """Enter 归屏分派（与主列表 / 收藏列表同一纪律）；首行再 ↑ 回输入框接着改词。"""
 
     BINDINGS: ClassVar[Bindings] = [
@@ -60,11 +58,10 @@ class SearchScreen(LocalListScreen):
         Binding("escape", "back", "bindings.back"),
         Binding("ctrl+y", "copy_link", "bindings.copy", show=False),
         Binding("ctrl+o", "open_browser", "bindings.browser", show=False),
-        Binding("ctrl+n", "more", "bindings.more", show=False),
         Binding("f1", "help", "bindings.help"),
     ]
 
-    DEFAULT_CSS = LIST_ROW_CSS + """
+    DEFAULT_CSS = """
     #search-input { dock: top; margin: 0 1; }
     #search-list { height: 1fr; }
     #search-empty { display: none; padding: 1 2; }
@@ -108,10 +105,8 @@ class SearchScreen(LocalListScreen):
     def _empty_text(self) -> str:
         return t("search.empty", q=self._query) if self._query.strip() else t("search.hint")
 
-    def _status_text(self, total: int, mounted: int) -> str:
-        if mounted < total:
-            return t("search.status", n=total, m=mounted)
-        return t("search.status_all", n=total)
+    def _status_text(self, total: int) -> str:
+        return t("search.status", n=total)
 
     # ---- 搜索特有 ----
 

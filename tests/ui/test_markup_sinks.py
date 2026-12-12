@@ -25,6 +25,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
+from rich.style import Style
 from textual.app import App, ComposeResult
 from textual.content import Content
 from textual.widgets import Header, Label, Static
@@ -34,7 +35,7 @@ from feedscope.core.models import FeedItem
 from feedscope.core.source import Source
 from feedscope.ui import feedback
 from feedscope.ui.dialogs import ConfirmScreen
-from feedscope.ui.list_render import build_item
+from feedscope.ui.list_render import Columns, RowStyle, layout_row, make_rows, row_strip
 from feedscope.ui.markup import escape
 from feedscope.ui.widgets import FeedNavItem
 from tests.support.tui import last_notification
@@ -74,9 +75,19 @@ class _Stub(Source):
         raise NotImplementedError  # 只借元信息列词汇，不开流
 
 
-def _row(tag: str, title: str = "t", meta: str = "") -> Static:
+_NO_STYLE = RowStyle(Style(), Style(), Style(), Style(), Style())  # 只看文本，不看样式
+
+
+def _row_text(tag: str, title: str = "t", meta: str = "") -> str:
+    """一行画出来的全部文本：源名列、元信息列、标题列都在里面。
+
+    列表行不是部件（ui/virtual_list.py）：行文本直接进 Strip，这条路上根本没有
+    markup 解析——用例照旧钉住敌意文本原样出现。"""
     item = FeedItem(source="rss", id="k/1", title=title, url="https://e.com", tag=tag, meta=meta)
-    return build_item(item, 40, 12, _Stub(), tag=tag, tag_width=30)
+    columns = Columns(meta=30, tag=30)  # 列给足：这里验的是原样出现，不是折行
+    (row,) = make_rows([item], lambda _it: _Stub(), unread=lambda _it: True)
+    layout_row(row, columns, 160)
+    return "".join(row_strip(row, line, 160, columns, _NO_STYLE).text for line in range(row.height))
 
 
 def _run(flow: Callable[[], Awaitable[None]]) -> None:
@@ -87,14 +98,10 @@ def _run(flow: Callable[[], Awaitable[None]]) -> None:
 def test_list_columns_treat_data_as_plain_text() -> None:
     """列表行三列都是用户/第三方数据：源名列（订阅名）、标题列（帖子标题）、
     元信息列（作者名）。大写开头的方括号词是重点——rich.markup.escape 漏转它。"""
-    _run(_row_flow)
-
-
-async def _row_flow() -> None:
-    app = _Host([_row(tag, title=tag, meta=tag) for tag in HOSTILE])
-    async with app.run_test(size=(120, 10)):
-        for selector in (".item-tag", ".item-title", ".item-score"):
-            assert [_plain(w) for w in app.query(selector)] == list(HOSTILE), selector
+    for hostile in HOSTILE:
+        text = _row_text(hostile, title=hostile, meta=hostile)
+        # 源名列 1 次（标题够短不折行）、元信息 1 次、标题 1 次
+        assert text.count(hostile) == 3, hostile
 
 
 def test_sidebar_feed_item_treats_label_as_plain_text() -> None:
@@ -342,11 +349,6 @@ def _site(tree: ast.AST, node: ast.Call) -> str:
 # 精确到单个出口：同一函数里新增的出口不沾光；被豁免的表达式一改，陈旧检查就会
 # 要求重新审一遍。新增必须给理由——这是防线不是绕道。
 _INTENTIONAL_MARKUP: dict[tuple[str, str, str], str] = {
-    ("list_render.py", "build_item", "meta_col(source, it)"): (
-        "元信息文本在 meta_col 内部逐条 escape 后包 [dim]"
-    ),
-    ("list_render.py", "build_item", "mark"): "未读圆点：调用方只传空串或 '●'",
-    ("list_render.py", "build_item", "fmt_relative(it.published)"): "相对时间只有数字与 m/h/d/-",
     ("screens/reading.py", "floor_head", "'  '.join(parts)"): (
         "author/fields 在函数内逐个 escape，lead 是 t() 文案；parts 靠 append 累加，门禁追不到"
     ),

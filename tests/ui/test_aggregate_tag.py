@@ -11,12 +11,11 @@ import asyncio
 
 import httpx
 import pytest
-from textual.widgets import Label, ListView
 
 from feedscope.core import http
 from feedscope.ui.app import FeedScopeApp
 from tests.sources.rss.fixtures import RSS_XML
-from tests.support.tui import settle
+from tests.support.tui import main_list, row_line, settle
 
 _FEEDS = """
 [rss.feeds]
@@ -50,29 +49,22 @@ def test_all_stream_renders_tag_column(rss_all_env) -> None:
         async with app.run_test(size=(100, 36)) as pilot:
             # 默认停聚合流「全部」：等首批上屏（两个订阅 × 样例条目）
             assert await settle(pilot, lambda: len(app.main.items) >= 2)
-            view = app.query_one("#feed", ListView)
-            rows = list(view.children)
-            tags = [r.query_one(".item-tag", Label) for r in rows]
-            assert rows, "聚合流有内容"
-            xs = {t.region.x for t in tags}
+            view = main_list(app)
+            rows = view.rows
+            assert rows and view.columns.tag > 0, "聚合流有内容，且占源名列"
+            xs = {row_line(view, i).index(row.tag) for i, row in enumerate(rows)}
             assert len(xs) == 1, "源名列成列（x 唯一）"
-            assert {str(t.content) for t in tags} == {"甲报", "另一个很长的订阅名"}
-            for r in rows:
-                assert "甲报" not in str(r.query_one(".item-score", Label).content)
-                assert "另一个很长的订阅名" not in str(
-                    r.query_one(".item-score", Label).content
-                ), "元信息列无订阅名前缀"
+            assert {row.tag for row in rows} == {"甲报", "另一个很长的订阅名"}
+            for row in rows:
+                assert "甲报" not in row.meta, "元信息列无订阅名前缀"
+                assert "另一个很长的订阅名" not in row.meta, "元信息列无订阅名前缀"
 
             # 切到单订阅流（边栏第 2 项）：整屏同源，源名列消失（不占列）
             await pilot.press("left")  # 进边栏
             await pilot.press("down")  # 下移到第一个单订阅流
             await pilot.press("enter")  # 回列表并刷新
             assert await settle(pilot, lambda: len(app.main.items) >= 1)
-            view = app.query_one("#feed", ListView)
-            from textual.css.query import NoMatches
-
-            for r in view.children:
-                with pytest.raises(NoMatches):
-                    r.query_one(".item-tag", Label)  # 单流行没有源名列部件
+            assert await settle(pilot, lambda: view.columns.tag == 0), "单订阅流：源名列不占列"
+            assert not any(row.tag for row in view.rows), "单订阅流没有源名文本"
 
     asyncio.run(flow())
