@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
 ### Added
 
 - The main list fills the terminal and loads more as you scroll. The first screen is topped up automatically until the viewport is full (unless the feed simply has nothing more); after that the next batch is fetched as soon as the viewport's bottom edge comes within one screen of the loaded content — whether you get there with the wheel, `PgDn` / `End` or by moving the cursor down — and a taller terminal refills the same way. `Ctrl+N` stays as the manual exit: automatic loading stops after a failed or empty batch instead of hammering the source (a failure still shows its toast and status line; an empty batch stays silent), and the key retries; at the end of the feed it still answers "no more". The same applies under `F4` / a title filter: unread or matching rows are topped up until the screen is full, and a batch none of whose rows make it to the screen ends that attempt
@@ -193,6 +195,7 @@ Initial release.
 - Editor-inspired VS Code Dark+ theme; every keybinding is a non-printing key (works while an IME is active); top tab bar and sidebar are clickable
 - Layout-change self-check: 0 items parsed → immediate "site may have changed" error; `feedscope probe` inspects all sources with raw samples saved to disk; `feedscope doctor` environment self-check; `feedscope rss` CLI for subscription management
 
+[0.7.0]: https://github.com/howardli/FeedScope/releases/tag/v0.7.0
 [0.6.0]: https://github.com/howardli/FeedScope/releases/tag/v0.6.0
 [0.5.0]: https://github.com/howardli/FeedScope/releases/tag/v0.5.0
 [0.4.2]: https://github.com/howardli/FeedScope/releases/tag/v0.4.2
