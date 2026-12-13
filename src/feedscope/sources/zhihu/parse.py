@@ -91,6 +91,16 @@ def _md(html: str) -> str:
     return re.sub(rf"({img}(?!\())(?:[ \t]*{img}(?!\())+", r"\1", text)
 
 
+def parse_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """分页响应的 data 数组里逐条是对象的那些；data 整体不是列表时给空表。
+
+    站点漂移会在数组里混进 null / 字符串：跳过它们，不让一条脏数据抛出裸的
+    AttributeError 炸掉整批——批的失败该是 SourceError，UI 才认得出限流 / 改版
+    （V2EX 的 _get_list、HN 的 _kids 同款）。取数层自己要扫这个数组时也走这里。"""
+    rows = data.get("data")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
 def parse_hot_list(data: dict[str, Any]) -> list[FeedItem]:
     """热榜 API（www/api/v3/feed/topstory/hot-lists/total）响应 -> FeedItem 列表。
 
@@ -102,7 +112,7 @@ def parse_hot_list(data: dict[str, Any]) -> list[FeedItem]:
     target.url 是字符串、精确——id 一律从 url 提取，id 字段仅作兜底。
     """
     out: list[FeedItem] = []
-    for r in data.get("data") or []:
+    for r in parse_rows(data):
         tgt = r.get("target") or {}
         m = re.search(r"/questions?/(\d+)", tgt.get("url") or "")
         qid = m.group(1) if m else str(tgt.get("id") or "")
@@ -122,15 +132,18 @@ def parse_hot_list(data: dict[str, Any]) -> list[FeedItem]:
     return out
 
 
-def parse_feed_item(r: dict[str, Any]) -> FeedItem | None:
+def parse_feed_item(r: Any) -> FeedItem | None:
     """推荐/关注 feed API 条目 -> FeedItem；None = 丢弃。
 
     只留能进终端详情的问题卡（详情只支持问题页，文章/想法/视频等不展示）：
     - answer 卡（推荐 TOPIC_ACKNOWLEDGED_* / 关注 MEMBER_[VOTEUP_|ANSWER_]）：
       标题取所属问题，作者取回答作者（与站方卡片展示的信息同源）
     - question 卡（关注 MEMBER_ASK_QUESTION）：标题直接在 target 上
-    - 其余（feed_group 分组卡、文章/想法/视频/广告）不进列表
+    - 其余（feed_group 分组卡、文章/想法/视频/广告）不进列表；连对象都不是的
+      元素（站点漂移混进来的 null / 字符串，见 parse_rows）同样丢弃
     """
+    if not isinstance(r, dict):
+        return None
     t = r.get("target") or {}
     if t.get("type") == "answer":
         q = t.get("question") or {}
@@ -190,7 +203,7 @@ def _api_comment(c: dict[str, Any]) -> Comment:
         votes=votes_text(likes),
         content_md=content_md,
         time=fmt_unix(created) if created else "",
-        replies=[_api_comment(r) for r in kids],
+        replies=[_api_comment(r) for r in kids if isinstance(r, dict)],
         raw_id=str(c.get("id") or ""),
     )
 
@@ -199,7 +212,7 @@ def parse_comments(data: dict[str, Any]) -> list[Comment]:
     """root_comment 一页 -> 顶层评论列表（删掉的/仅自己可见的不算数）。"""
     roots = [
         c
-        for c in data.get("data") or []
+        for c in parse_rows(data)
         if not c.get("is_delete") and not c.get("is_visible_only_to_myself")
     ]
     return [_api_comment(c) for c in roots]
@@ -213,7 +226,7 @@ def parse_answers(data: dict[str, Any], qid: str) -> list[Answer]:
     （罕见混入）跳过。
     """
     out: list[Answer] = []
-    for a in data.get("data") or []:
+    for a in parse_rows(data):
         tgt = a.get("target") or {}
         aid = str(tgt.get("id") or "")
         if tgt.get("type") != "answer" or not aid:

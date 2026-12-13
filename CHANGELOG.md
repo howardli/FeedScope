@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Switching floors on the answer screen with `←` / `→` while the comments are still loading — or after its first load failed — crashed the whole TUI with `DuplicateIds`. The dimmed outgoing content still held the "loading comments" line and the incoming content mounted a second one with the same id; the status line is addressed by class now, like the rest of the body, and the case has its own test
+- A first load that runs into a `429` (opening an answer's comments, or a question's detail) follows the same rate-limit protocol as scrolling: it enters the cooldown instead of only reporting a failure, `Ctrl+N` meanwhile just reports the remaining time instead of re-sending the request the site just rejected, and when the cooldown ends the first load is retried by itself if the screen is still in front
+- Zhihu, Reddit and X now honour `Retry-After`. The in-page fetch of the channel tab used to return only the status code for a non-2xx response, so the cooldown of the three strictest sites was always the fixed 30 seconds; the header now travels back with the status and lands on the `SourceError`, as it already did for the httpx sources
+- X: a `200` response that carries both `data` and a non-fatal `errors` array (a partial failure) is handed to the parser. It used to count as a rotten request shape: the tab was reopened, the shape re-harvested and — nothing new being found — the good data was thrown away
+- Zhihu: an element that is not an object inside a page's `data` array is skipped instead of raising a bare `AttributeError` that failed the whole batch as an unnamed technical error (V2EX and HN already filtered; Zhihu's feeds, hot list, answers and comments now do too)
+- Telegram: when the post number can no longer be read from `data-post` (the page format changed), the page that did parse is still shown and the next page reports it as a typed error with the "site may have changed" hint — before, a bare `ValueError` failed the channel's first screen outright
+- The channel tab no longer leaks pages. `ChannelTab.reset()` (the X shape self-heal) closed nothing, leaving one x.com tab behind per harvest until the browser session ended, and the `evaluate()` self-heal could discard a page a concurrent call had just reopened
+- Atomic writes use a per-process temp file name. Two processes writing the same file (two TUIs, or the TUI and `feedscope rss add`) shared `<name>.tmp`: one could move the other's half-written file into place, or lose its own update when the file had already been renamed away
+- Scroll loading, four edge cases of the engine: a prefetch trigger arriving while a round is in flight is no longer dropped (the round re-judges with prefetch semantics once its batch has landed — the list used to sit still with the user one screen from the bottom until the next scroll); the first automatic batch after a new loader no longer waits out the interval left over from the previous loader; a `Ctrl+N` queued during a batch that then fails without a `429` is still carried out instead of being swallowed; and a `Ctrl+N` queued during a cooldown is dropped when the screen gets covered before the cooldown ends — nobody is watching, and `ScreenResume` requests again on the way back
+- The resume position no longer stores the previous feed's selected item under a feed you have just switched to when you quit before the new selection is reported. Ids are shared between the RSS "all" feed and a single subscription, so the next start could land on an unrelated row; the mirrored selection now carries its feed and is only saved for that one
+- Search strips the body text of the cached items once, while the index is built in the worker thread. Every keystroke used to strip the full RSS bodies of the whole corpus again on the event loop, which made the input box stutter on a large cache
+- The link picker lists links whose quoted title contains parentheses (`[text](url "a (b) c")`); they were dropped from the list even though the body rendered them
+- The hover highlight follows the mouse when the list scrolls or its rows change underneath a stationary mouse; it used to stay on the row that had scrolled away until the mouse moved
+- A re-layout of a reading screen that fails mid-way (usually because the screen is closing) is still abandoned quietly, but is now logged at debug level so a swallowed render error leaves a trace
+
 ## [0.7.0] - 2026-12-12
 
 ### Added

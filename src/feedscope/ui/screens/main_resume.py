@@ -23,6 +23,8 @@ class ResumeTracker:
         self.screen = screen
         self.target: str | None = None  # 续读目标：上次停下的条目 id（列表画出来后按它定位选中）
         self.cursor_id = ""  # 当前选中条目的 id（选中变化的镜像，退出时要读）
+        # 那条目所在 (源, 流)：换了流 / 站之后旧镜像就不作数了（见 mirror / save）
+        self.cursor_of: tuple[str, str] | None = None
 
     def drop(self) -> None:
         """用户自己动了选中 / 换了流或站：续读目标作废。
@@ -30,6 +32,21 @@ class ResumeTracker:
         续读目标要活到抓取定稿那一次上屏（缓存先画的那一轮不算数），期间
         用户已经挪了地方的话，迟到的定稿不能再把选中拽回原来那条。"""
         self.target = None
+
+    def mirror(self, item_id: str) -> None:
+        """选中变了（主屏的 VirtualList.Highlighted 处理器调）：把条目 id 镜像下来，
+        连同它所在的 (源, 流)。
+
+        带上出处是因为光标消息异步送达：换了流 / 站之后、新行集的选中还没报上来
+        这一小段里（刷新被旧 loader 的 close 卡着时会有一阵），镜像的还是上一个流的
+        那条。save() 只认当前流的——否则旧流的条目 id 会被存到新流名下，而 id 在
+        别的流里也可能存在（RSS 的「全部」与单订阅共用条目），下次启动就落到一条
+        不相干的行上。"""
+        screen = self.screen
+        where = (
+            (screen.current_source.source_id, screen.current_feed) if screen.sources else ("", "")
+        )
+        self.cursor_id, self.cursor_of = item_id, where
 
     # ---- 启动：回到上次停下的源与流 ----
 
@@ -73,14 +90,15 @@ class ResumeTracker:
     def save(self) -> None:
         """退出时记下看到哪儿了（源 / 流 / 选中条目）。
 
-        条目读的是 cursor_id（选中变化的镜像，主屏在 VirtualList.Highlighted 里记下）
-        而不是去查列表：卸载钩子跑到的
-        时候列表控件已经不在树上了，查不到。"""
+        条目读的是 cursor_id（选中变化的镜像，主屏在 VirtualList.Highlighted 里
+        经 mirror 记下）而不是去查列表：卸载钩子跑到的
+        时候列表控件已经不在树上了，查不到。镜像只认当前流的（出处见 mirror）：
+        刚换了流、新行集的选中还没报上来的话，按「还没有选中」记。"""
         if not self.screen.sources:
             return  # 一个源都没启用：没有「位置」可记
         source_id, feed = self.screen.current_source.source_id, self.screen.current_feed
         last = self.screen._tui.state.last_position()
-        item_id = self.cursor_id
+        item_id = self.cursor_id if self.cursor_of == (source_id, feed) else ""
         if not item_id and (last.get("source"), last.get("feed")) == (source_id, feed):
             # 列表还没画出来就退出了（启动后一秒内）：还是同一个流，保留上次记的
             # 条目——拿空值盖掉的话，续读目标白白丢一回

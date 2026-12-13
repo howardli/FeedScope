@@ -386,6 +386,37 @@ def test_mouse_click_opens_the_clicked_row() -> None:
     asyncio.run(run())
 
 
+def test_hover_follows_the_mouse_when_content_moves_under_it() -> None:
+    """鼠标没动而列表在它底下滚动（滚轮 / 键盘）：悬停换成此刻压在鼠标底下的那一行。
+    修复前亮着的一直是下标没变的那一行——它已经滚开，鼠标底下那行反而不亮，直到
+    鼠标再动一下。"""
+
+    async def run() -> None:
+        app = ListApp(_tall(12))  # 12 行 × 2 行高 = 24 行内容，视口 11 行
+        async with app.run_test(size=(40, 11)) as pilot:
+            await pilot.pause()
+            view = app.query_one(VirtualList)
+            hover_bg = view.get_component_rich_style("vlist--hover").bgcolor
+            row_bg = view.get_component_rich_style("vlist--row").bgcolor
+            await pilot.hover(VirtualList, offset=(4, 7))  # 内容区第 7 行 = 第 3 行的第二行
+            await pilot.pause()
+            assert view._hover == 3
+
+            view.scroll_to(y=2, animate=False, immediate=True)  # 内容上走两行
+            await pilot.pause()
+            assert view._hover == 4, "鼠标底下换成了第 4 行"
+            assert _first_style(_painted(view, 6)).bgcolor == hover_bg, "第 4 行（屏上第 6、7 行）亮"
+            assert _first_style(_painted(view, 4)).bgcolor == row_bg, "滚开的第 3 行不再亮"
+
+            # 行集换成每行一行高的：set_rows 把视口带回光标行（顶部），鼠标停在内容区
+            # 第 7 行，压着的换成第 7 行——不再是一行两行高时的第 3 行
+            view.set_rows([_row(i, f"单行 {i}") for i in range(20)], index=0)
+            await pilot.pause()
+            assert view.scroll_offset.y == 0 and view._hover == 7, "行集换了：按新行高重算"
+
+    asyncio.run(run())
+
+
 # ---- 开销：不随行数增长 ----
 
 

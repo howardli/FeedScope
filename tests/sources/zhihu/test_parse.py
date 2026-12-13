@@ -264,3 +264,39 @@ def test_zhihu_api_comment() -> None:
     assert parse_comments({"data": []}) == []  # 空页不炸
 
 
+def test_zhihu_dirty_rows_are_skipped_not_fatal() -> None:
+    """data 数组里混进 null / 字符串（站点漂移），或 data 整体不是列表：跳过脏元素，
+    不抛裸的 AttributeError 炸掉整批——批的失败该是 SourceError，UI 才认得出限流 /
+    改版（V2EX / HN 的列表解析同款）。"""
+    dirty = [None, "oops", 42]
+    hot = {
+        "data": [
+            *dirty,
+            {"detail_text": "1 万热度", "target": {"id": 7, "type": "question", "title": "好条目"}},
+        ]
+    }
+    assert [it.title for it in parse_hot_list(hot)] == ["好条目"]
+    assert parse_hot_list({"data": {"not": "a list"}}) == [] and parse_hot_list({}) == []
+
+    assert parse_feed_item(None) is None and parse_feed_item("x") is None, "非对象元素丢弃"
+    card = {"target": {"id": 5, "type": "question", "title": "提问"}}
+    assert parse_feed_item(card) is not None
+
+    comments = {
+        "data": [
+            None,
+            {
+                "id": 1,
+                "author": {"name": "甲"},
+                "content": "x",
+                "child_comments": [None, {"id": 2, "author": {"name": "乙"}, "content": "y"}],
+            },
+        ]
+    }
+    (top,) = parse_comments(comments)
+    assert top.author == "甲" and [r.author for r in top.replies] == ["乙"], "子回复里的脏元素同样跳过"
+
+    answers = {"data": ["oops", {"target": {"id": 3, "type": "answer", "author": {"name": "答主"}}}]}
+    assert [a.author for a in parse_answers(answers, "9")] == ["答主"]
+
+

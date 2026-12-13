@@ -392,15 +392,15 @@ class MainScreen(MainReadScreen):
     # ---- 续读位置：退出时记下源 / 流 / 选中条目，下次启动回到这里 ----
 
     def on_virtual_list_highlighted(self, event: VirtualList.Highlighted) -> None:
-        """选中项变了：把它的条目 id 镜像到 _cursor_id（续读位置退出时要读）。
+        """选中项变了：把它的条目 id 镜像到 ResumeTracker（续读位置退出时要读）。
 
         程序的 / 键盘的 / 鼠标点击的选中变化、行集在光标脚下换过，都会发这个
         消息——退出时列表已不在树上，位置只能在列表还在时记在普通属性里。消息是
         异步的，取的是处理时刻的光标：重画期间的中间消息都按最终状态算，留下一份
-        与屏上一致的镜像。"""
+        与屏上一致的镜像（连同它是哪个流的，见 ResumeTracker.mirror）。"""
         if event.control.id != "feed":  # 只认主列表：别的列表也会发同名消息
             return
-        self.resume.cursor_id = (current.id if (current := event.control.current) else "")
+        self.resume.mirror(current.id if (current := event.control.current) else "")
         # 光标移动也看一眼补货：铺不满的列表滚不动，↓ 走到底不会再有滚动事件
         self.flow.fill.request()
 

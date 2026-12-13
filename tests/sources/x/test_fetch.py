@@ -247,6 +247,29 @@ def test_graphql_429_is_not_shape_rot(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(tab.fetches) == 1 and tab.resets == 0
 
 
+def test_graphql_429_carries_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    """限流响应带 Retry-After：进 SourceError.retry_after——UI 据它按对方说的时长冷却，
+    而不是一律固定 30 秒（通道页签 fetch 与 httpx 同一条约定）。"""
+    _mock(monkeypatch, lambda url: (429, {"errors": [{"code": 88}]}, 120))
+    with pytest.raises(SourceError) as info:
+        asyncio.run(fetch_entries("foryou", None))
+    assert info.value.status == 429 and info.value.retry_after == 120
+
+
+def test_partial_errors_with_data_are_not_shape_rot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """200 + errors + data：部分失败（个别条目取不到 / 超时之类），时间线本体是好的——
+    照常解析，不为它重开页签重割。修复前只要带 errors 就当形状腐烂：重割不出新形状
+    再把到手的数据整批丢掉。只有 errors 没有 data 才是 queryId 失效的形态。"""
+    payload = _tl_payload(["1", "2"], "cur-1")
+    payload["errors"] = [{"message": "Atom entry with clientEventLabel was not found"}]
+    tab = _mock(monkeypatch, lambda url: (None, payload))
+
+    entries, cursor = asyncio.run(fetch_entries("foryou", None))
+
+    assert len(entries) == 3 and cursor == "cur-1", "数据照常到手"
+    assert len(tab.fetches) == 1 and tab.resets == 0, "不重割、不重试"
+
+
 # ---- TweetDetail：种子起步，失效懒深度截获 ----
 
 

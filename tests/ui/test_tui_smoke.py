@@ -630,7 +630,7 @@ async def _run_answer_empty_comments_resize_flow(monkeypatch) -> None:
         assert await settle(
             pilot,
             lambda: len(answer.query(".tail-empty")) == 1
-            and len(answer.query("#cm-loading")) == 0,
+            and len(answer.query(".cm-status")) == 0,
         ), "resize 后评论空态丢失（退回加载中）"
 
 
@@ -1055,7 +1055,7 @@ async def _run_answer_comments_failure(monkeypatch) -> None:
         assert isinstance(answer, AnswerScreen)
         assert await settle(pilot, lambda: answer._comments_error is not None)
         assert "403" in answer._comments_error, "_comments_error 存原始失败文案"
-        status = str(answer.query_one("#cm-loading", Static).content)
+        status = str(answer.query_one(".cm-status", Static).content)
         assert "评论加载失败" in status and "Ctrl+N" in status, "状态行带重试指路"
 
         await pilot.press("ctrl+n")  # 重试：这次成功

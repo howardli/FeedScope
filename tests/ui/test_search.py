@@ -43,13 +43,38 @@ def test_search_title_hits_first_then_body_hits_each_newest_first() -> None:
         _item("x", 4, "rust-analyzer tips", published=100),
         _item("hn", 5, "unrelated", published=500),
     ]
-    assert [it.id for it in search.search(items, "rust")] == ["i3", "i4", "i2"], (
+    index = search.collect(items)
+    assert [it.id for it in search.search(index, "rust")] == ["i3", "i4", "i2"], (
         "标题命中在前（新的在前），正文命中在后"
     )
-    assert [it.id for it in search.search(items, "RUST BORROW")] == ["i2"], "多词全部命中（AND），大小写不敏感"
-    assert search.search(items, "rust") == search.search(items, "  ruST ")
-    assert search.search(items, "nothing-here") == []
-    assert search.search(items, "   ") == [], "空关键词 = 不搜"
+    assert [it.id for it in search.search(index, "RUST BORROW")] == ["i2"], "多词全部命中（AND），大小写不敏感"
+    assert search.search(index, "rust") == search.search(index, "  ruST ")
+    assert search.search(index, "nothing-here") == []
+    assert search.search(index, "   ") == [], "空关键词 = 不搜"
+
+
+def test_body_text_is_stripped_once_when_the_index_is_built(monkeypatch) -> None:
+    """正文在读条目表时剥好并 casefold：之后每敲一个键的重筛只剩子串匹配，不再碰
+    HTML（RSS 正文一篇 5-20KB，几十个订阅的缓存每键现剥一遍会把搜索框卡住）。"""
+    index = search.collect(
+        [
+            _item("rss", 1, "Weekly", published=1, content_html="<p>all about <b>Rust</b> &amp; borrow</p>"),
+            _item("tg", 2, "Notes", content_md="**Rust** 笔记"),
+            _item("hn", 3, "No body"),
+        ]
+    )
+    assert index.bodies == {
+        ("rss", "i1"): " all about  rust  & borrow ",  # 标签各换成一个空格
+        ("tg", "i2"): "**rust** 笔记",
+        ("hn", "i3"): "",
+    }
+
+    def never(item: FeedItem) -> str:
+        raise AssertionError("重筛不该再剥正文")
+
+    monkeypatch.setattr(search, "body_text", never)
+    assert [it.id for it in search.search(index, "RUST")] == ["i1", "i2"], "正文命中：新的在前（已 casefold）"
+    assert [it.id for it in search.search(index, "borrow")] == ["i1"]
 
 
 def test_collect_merges_favorites_and_cache_dedup_and_skips_broken_files() -> None:
@@ -57,8 +82,8 @@ def test_collect_merges_favorites_and_cache_dedup_and_skips_broken_files() -> No
     feed_cache.save("rss", "blog", [_item("rss", 1, "同一篇"), _item("rss", 3, "订阅流独有")])
     feed_cache.save("hn", "front", [_item("hn", 9, "一个 HN 帖子")])
     (feed_cache.cache_dir() / "broken.json").write_text("{ not json", encoding="utf-8")
-    items = search.collect([_item("x", 7, "一条收藏")])
-    assert [(it.source, it.id) for it in items] == [
+    index = search.collect([_item("x", 7, "一条收藏")])
+    assert [(it.source, it.id) for it in index.items] == [
         ("x", "i7"),
         ("hn", "i9"),
         ("rss", "i1"),
@@ -114,7 +139,7 @@ async def _clear(pilot, n: int) -> None:
 async def _open_search(pilot, app: FeedScopeApp) -> SearchScreen:
     await pilot.press("f6")
     assert await settle(pilot, lambda: isinstance(app.screen, SearchScreen))
-    assert await settle(pilot, lambda: app.screen._items), "索引完成（收藏 + 各流缓存）"
+    assert await settle(pilot, lambda: app.screen._index.items), "索引完成（收藏 + 各流缓存）"
     assert await settle(pilot, lambda: app.screen.focused is app.screen.query_one("#search-input", Input))
     return app.screen
 

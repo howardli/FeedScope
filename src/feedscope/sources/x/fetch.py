@@ -286,7 +286,7 @@ async def harvest() -> None:
     ——种子还在，取数不受阻。TweetDetail 不进 grep：种子 + 懒深度截获
     （_deep_capture_detail）已覆盖。
     """
-    _tab.reset()
+    await _tab.reset()  # 重开页签：旧页签真关掉（每次自愈漏一只 x.com 页签的话，会话越长占得越多）
     try:
         await _tab.get()  # 重开页签（goto 完成），收割才算数
     except Exception:
@@ -383,13 +383,14 @@ async def _deep_capture_detail() -> _Op | None:
     return parsed[1]
 
 
-async def _raw(url: str, *, source: str) -> tuple[int | None, dict[str, Any]]:
-    """一次页签 fetch -> (状态码或 None, body)；解包/报错/样本落盘见 ChannelTab.fetch。"""
-    status, body = await _tab.fetch(
+async def _raw(url: str, *, source: str) -> tuple[int | None, dict[str, Any], float | None]:
+    """一次页签 fetch -> (状态码或 None, body, Retry-After 秒数或 None)；
+    解包/报错/样本落盘见 ChannelTab.fetch。"""
+    status, body, retry_after = await _tab.fetch(
         url, source=source, headers=_GQL_HEADERS, cookie_headers=_CSRF_FROM_COOKIE
     )
     # 登录墙 HTML / 代理错误页（不是 GraphQL JSON）由 ChannelTab.fetch 统一报
-    return status, (body or {})
+    return status, (body or {}), retry_after
 
 
 def _url(op_name: str, op: _Op, extra_vars: dict[str, Any] | None) -> str:
@@ -426,7 +427,7 @@ async def _graphql(
             raise SourceError(t("errors.x_no_shape", source=source))
     for attempt in range(2):
         url = _url(op_name, op, extra_vars)
-        status, body = await _raw(url, source=source)
+        status, body, retry_after = await _raw(url, source=source)
         if (
             status == 401
         ):  # auth_token 被服务端吊销：清失效 cookie（判登 cookie 在即算已登录会一直被骗）再引导重登
@@ -436,9 +437,15 @@ async def _graphql(
             raise SourceError(t("errors.x_403", source=source)) from None
         if status and status not in _SHAPE_ROT:
             raise SourceError(
-                t("errors.x_status_retry", source=source, status=status), status=status
+                t("errors.x_status_retry", source=source, status=status),
+                status=status,
+                retry_after=retry_after,  # 429 带 Retry-After：限流冷却的时长以它为准
             ) from None
-        if not status and not body.get("errors"):
+        if not status and (not body.get("errors") or body.get("data")):
+            # 没有 errors，或者 errors 之外还带着 data：后者是部分失败（个别条目取
+            # 不到 / 超时之类），时间线本体是好的——照常交给解析层取其所有。形状
+            # 腐烂（queryId 失效）的形态是只有 errors：把它也算进去的话，每次部分
+            # 失败都要重开页签重割一遍，割不出新形状再把到手的数据整批丢掉
             return body
         if attempt == 0:  # 形状腐烂（errors/400/404/422）：重割出的新形状原参重试一次
             healed = await _heal_shape(op_name, op)

@@ -30,6 +30,7 @@ from platformdirs import user_cache_path
 
 from feedscope.core import samples
 from feedscope.core.errors import SourceError
+from feedscope.core.http import retry_after_value
 from feedscope.core.i18n import t
 from feedscope.core.jsonio import dump_atomic
 
@@ -213,12 +214,14 @@ class ChannelTab:
             try:
                 return await page.evaluate(script, arg)
             except Exception:
-                # 弃掉的页签要真关掉：只置 None 会让它在 context 里留成孤儿页，
-                # 自愈几次就多出几只（浏览器会话关闭前一直占内存）
-                await close_page(page)
+                # 还是自己那只才弃：evaluate 不在会话锁里，并发的另一个调用可能已经
+                # 重开并换上了新页签——无条件置 None 会把那只活的丢成孤儿页
+                if self._page is page:
+                    await self.reset()  # 弃掉的页签要真关掉（孤儿页占内存，见 reset）
+                else:
+                    await close_page(page)
                 if attempt:
                     raise
-                self._page = None
 
     async def fetch(
         self,
@@ -229,8 +232,9 @@ class ChannelTab:
         cookie_headers: dict[str, str] | None = None,
         referrer: str | None = None,
         as_text: bool = False,
-    ) -> tuple[int | None, Any]:
-        """页签里发一次 fetch -> (HTTP 状态码或 None, 正文)；网络/结构失败转 SourceError。
+    ) -> tuple[int | None, Any, float | None]:
+        """页签里发一次 fetch -> (HTTP 状态码或 None, 正文, Retry-After 秒数或 None)；
+        网络/结构失败转 SourceError。
 
         统一的页内取数原语（知乎/Reddit/X 共用，返回约定 __status/__error/
         __body 见 _FETCH_JS）：UA/头序/cookie/TLS 全是真 Chrome 的，调用方只
@@ -240,7 +244,10 @@ class ChannelTab:
         拿 HTML 文本（Reddit）否则按 JSON 解析（知乎/X），此时顶层不是 JSON
         对象（登录墙 HTML / 代理错误页）也在这里一并报「结构异常」。成功且
         拿到正文时顺手落样本（samples 未开启零开销，probe 改版修复流水线
-        三源同权）。状态码原样上交，401/403 的语义转译归各源。
+        三源同权）。状态码原样上交，401/403 的语义转译归各源；非 2xx 响应带
+        Retry-After 的话一并带回（秒数，同源响应才读得到这个头）——源在抛 429 的
+        SourceError 时把它填进 retry_after，限流冷却的时长以它为准（与 core/http
+        同一条约定，见 core.errors.SourceError）。
         """
         try:
             data = await self.eval(
@@ -273,16 +280,23 @@ class ChannelTab:
         if not as_text and body is not None and not isinstance(body, dict):
             raise SourceError(t("errors.bad_structure_not_object", source=source))
         status_i = int(status) if status else None
+        retry_after = retry_after_value(data.get("__retry_after")) if status_i else None
         if status_i is None and body is not None:
             # 样本名用通道名（ascii：zhihu/reddit/x），source 只管错误文案——
             # 纯中文标签过 url_name 会被清成 src，样本就没主了
             text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
             samples.save(samples.url_name(self._name, url), text)
-        return status_i, body
+        return status_i, body, retry_after
 
-    def reset(self) -> None:
-        """弃单例（下一次 get 重开）；出错自愈路径用。"""
-        self._page = None
+    async def reset(self) -> None:
+        """弃单例（下一次 get 重开）；出错自愈路径用。
+
+        弃掉的页签真关掉：只置 None 会让它在 context 里留成孤儿页——自愈一次多
+        一只整页的 SPA（浏览器会话关闭前一直占内存）。先摘引用再关：关页要等，
+        这期间并发的 get() 该去开新页，不该再把要关的这只发出去。"""
+        page, self._page = self._page, None
+        if page is not None:
+            await close_page(page)
 
 
 # 页内 fetch 的超时（毫秒），与页面导航超时同值。fetch 自身不超时、
@@ -292,9 +306,10 @@ class ChannelTab:
 _FETCH_TIMEOUT_MS = 30_000
 _TIMEOUT_MARK = "__timeout__"
 
-# 页签里执行的统一 fetch：失败按约定回 __status（非 2xx）/__error（网络或
-# 解析异常），成功回 __body（文本或 JSON）。cookie_headers 把指定 cookie 的
-# 值就地提升为请求头（页内读永远新鲜）；不抛 JS 异常穿过 evaluate
+# 页签里执行的统一 fetch：失败按约定回 __status（非 2xx，带 Retry-After 就一起带
+# __retry_after——同源响应才读得到）、__error（网络或解析异常），成功回 __body
+# （文本或 JSON）。cookie_headers 把指定 cookie 的值就地提升为请求头（页内读永远
+# 新鲜）；不抛 JS 异常穿过 evaluate
 _FETCH_JS = """
 async ([url, headers, cookieHeaders, referrer, asText]) => {
   try {
@@ -312,7 +327,11 @@ async ([url, headers, cookieHeaders, referrer, asText]) => {
     };
     if (referrer) opts.referrer = referrer;
     const r = await fetch(url, opts);
-    if (!r.ok) return { __status: r.status };
+    if (!r.ok) {
+      const retryAfter = r.headers.get("Retry-After");
+      if (retryAfter) return { __status: r.status, __retry_after: retryAfter };
+      return { __status: r.status };
+    }
     return { __body: asText ? await r.text() : await r.json() };
   } catch (e) {
     return { __error: e.name === "TimeoutError" ? "__TIMEOUT_MARK__" : String(e) };

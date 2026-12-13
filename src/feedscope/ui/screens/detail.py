@@ -155,7 +155,8 @@ class DetailScreen(PagedReadingScreen):
             logger.warning(
                 "详情加载失败 source=%s id=%s", self.source.source_id, self.item.id, exc_info=True
             )
-            feedback.fail(self.app, self.source, exc)
+            if not self._note_first_load_failure(exc):  # 限流的提示已在那里给过
+                feedback.fail(self.app, self.source, exc)
             self.app.sub_title = t("read.status_failed")  # 常驻失败标记（与列表屏面包屑同一手法）
             reason = escape(feedback.failure_text(self.source, exc))
             await self._replace_body([self._status_line(t("read.load_failed_retry", text=reason))])

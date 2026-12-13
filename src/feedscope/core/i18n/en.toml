@@ -188,6 +188,7 @@ zhihu_answer_out_of_range = "{label}: that answer is not loaded yet — press Ct
 zhihu_answer_no_id = "{label}: cannot get that answer's id, the comment layer is unavailable for now"
 zhihu_comments_failed = "{label}: failed to open comments: {error}"
 zhihu_no_question_id = "{label}: this item has no question id, cannot open detail"
+telegram_cursor = "Telegram @{name}: the post number could not be read from the page, so older posts cannot be fetched — the site may have changed (feedscope probe can re-check)"
 
 # Shared vocabulary (source ClassVars point here; per-source words live in sources.<id>.*)
 [units]

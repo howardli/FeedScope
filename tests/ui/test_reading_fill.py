@@ -752,6 +752,136 @@ def test_comments_rate_limited_cools_down_too(short_registry, monkeypatch) -> No
     asyncio.run(run())
 
 
+def test_comments_first_load_rate_limited_waits_out_the_cooldown(
+    short_registry, monkeypatch
+) -> None:
+    """评论首载（进回答屏那一下）撞 429：也进冷却——不报「加载失败」的错误 toast；
+    Ctrl+N 不立刻重发（只说还要等多久）；到点屏在前台就自己重走首载。"""
+    calls = {"n": 0}
+
+    async def open_comments(self, index: int) -> PagedCommentsLoader:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SourceError("短桩 评论接口限流（HTTP 429）", status=429)
+        return PagedCommentsLoader(*StubSourceShort.comment_batches())
+
+    monkeypatch.setattr(PagedDetailLoader, "open_comments", open_comments)
+
+    async def run() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=SIZE) as pilot:
+            await _open_detail(pilot, app)
+            await pilot.press("enter")
+            assert await settle(
+                pilot, lambda: isinstance(app.screen, AnswerScreen) and app.screen._comments_error
+            ), "评论首载失败上屏"
+            answer = app.screen
+            assert isinstance(answer, AnswerScreen)
+            assert answer.loader is None and answer.fill.cooling() > 0, "首载撞 429：进冷却"
+            assert last_notification(app) == "短桩 请求太频繁，30 秒后自动重试", "提示是限流，不是失败"
+            failed = str(answer.query_one(".cm-status", Static).content)
+            assert "评论加载失败" in failed, "屏上留着常驻的失败态"
+
+            await pilot.press("ctrl+n")  # 冷却中按键：不立刻重发
+            await _calm(pilot)
+            assert calls["n"] == 1 and answer.fill.cooling() > 0
+            assert last_notification(app).startswith("请求太频繁，约 ")
+
+            _cooling_ends_soon(answer)
+            assert await settle(pilot, lambda: answer.loader is not None), "到点自己重走首载"
+            assert await _idle(pilot, answer)
+            assert calls["n"] == 2 and answer.fill.cooling() == 0
+            assert not answer.query(".cm-status"), "评论上屏后失败行摘掉"
+
+    asyncio.run(run())
+
+
+def test_detail_first_load_rate_limited_waits_out_the_cooldown(
+    short_registry, monkeypatch
+) -> None:
+    """问题详情首载撞 429：同一套协议。冷却中被别的屏盖住的话，到点不重试（没人看着）；
+    回前台后 Ctrl+N 照常重试。"""
+    calls = {"n": 0}
+    batches = StubSourceShort.answer_batches()
+
+    def make(item: FeedItem) -> DetailLoader:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SourceError("短桩 详情接口限流（HTTP 429）", status=429)
+        return PagedDetailLoader(*batches)
+
+    _use_loader(monkeypatch, make)
+
+    async def run() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=SIZE) as pilot:
+            assert await settle(pilot, lambda: len(app.main.items) == 3)
+            await pilot.press("enter")
+            assert await settle(
+                pilot, lambda: isinstance(app.screen, DetailScreen) and app.screen.fill.cooling() > 0
+            ), "首载撞 429：进冷却"
+            detail = app.screen
+            assert isinstance(detail, DetailScreen)
+            assert detail.loader is None and not detail._rendered
+            assert "加载失败" in str(detail.query_one(".read-status", Static).content)
+            assert last_notification(app) == "短桩 请求太频繁，30 秒后自动重试"
+
+            await pilot.press("ctrl+n")  # 冷却中按键：不立刻重发
+            await _calm(pilot)
+            assert calls["n"] == 1
+            assert last_notification(app).startswith("请求太频繁，约 ")
+
+            await pilot.press("f1")
+            assert await settle(pilot, lambda: isinstance(app.screen, HelpScreen)), "被帮助盖住"
+            _cooling_ends_soon(detail)
+            await _calm(pilot)
+            assert calls["n"] == 1 and detail.fill.cooling() == 0, "被盖住：到点不重试"
+
+            await pilot.press("escape")
+            assert await settle(pilot, lambda: app.screen is detail)
+            await pilot.press("ctrl+n")  # 回到前台：冷却已过，按键照常重试
+            assert await settle(pilot, lambda: detail._rendered), "重走首载上屏"
+            assert await _idle(pilot, detail)
+            assert calls["n"] == 2
+
+    asyncio.run(run())
+
+
+def test_detail_first_load_rate_limited_retries_by_itself(short_registry, monkeypatch) -> None:
+    """问题详情首载撞 429、屏一直在前台：没人按键，到点也自己重走首载（回答屏那一条
+    已经验过，这里验的是详情屏的收尾：重试先挂一行「加载中…」，再经 _replace_body
+    一次换上正文）。"""
+    calls = {"n": 0}
+    batches = StubSourceShort.answer_batches()
+
+    def make(item: FeedItem) -> DetailLoader:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SourceError("短桩 详情接口限流（HTTP 429）", status=429)
+        return PagedDetailLoader(*batches)
+
+    _use_loader(monkeypatch, make)
+
+    async def run() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=SIZE) as pilot:
+            assert await settle(pilot, lambda: len(app.main.items) == 3)
+            await pilot.press("enter")
+            assert await settle(
+                pilot, lambda: isinstance(app.screen, DetailScreen) and app.screen.fill.cooling() > 0
+            ), "首载撞 429：进冷却"
+            detail = app.screen
+            assert isinstance(detail, DetailScreen)
+
+            _cooling_ends_soon(detail)
+            assert await settle(pilot, lambda: detail._rendered), "到点自己重走首载"
+            assert await _idle(pilot, detail)
+            assert calls["n"] == 2 and detail.fill.cooling() == 0
+            assert not detail.query(".read-status") and not detail.query("#detail-loading")
+
+    asyncio.run(run())
+
+
 def test_retarget_lifts_the_cooldown(short_registry, monkeypatch) -> None:
     """冷却中按 → 换篇：新篇的首载已经到手，上一篇的限流不该挡着它自己铺满。"""
 

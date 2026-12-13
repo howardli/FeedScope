@@ -185,6 +185,7 @@ zhihu_answer_out_of_range = "{label} 该回答不在已加载范围内，先在�
 zhihu_answer_no_id = "{label} 拿不到该回答的 id，暂时无法进评论层"
 zhihu_comments_failed = "{label} 评论区打开失败：{error}"
 zhihu_no_question_id = "{label} 该条目没有问题 id，无法进详情"
+telegram_cursor = "Telegram @{name}：从页面认不出帖子编号，翻不到更旧的帖子，站点可能已改版（feedscope probe 可复查）"
 
 # 共享词汇（源词汇表 ClassVar 指向这里；各源专有词在 sources.<id>.*）
 [units]

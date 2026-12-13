@@ -36,7 +36,8 @@
   三列宽度 / 状态行文本 /                          F4 / 过滤词变化时调 fill.resume）
   补货的在途、停手与限流冷却 / 首屏攒批
   resume.target / cursor_id   ResumeTracker      restore / index_in / drop / 主屏的
-                                                 VirtualList.Highlighted 处理器（记 cursor_id）
+                                                 VirtualList.Highlighted 处理器（经 mirror 记
+                                                 cursor_id 与它所在的流）
 
 阅读家族的状态归属（PagedReadingScreen 一层声明）：loader / _exhausted / _settled
 （正文是否定稿：首批、上一批、重排都已收尾）归屏，只有定稿态才量几何取下一批；

@@ -69,7 +69,7 @@ class SearchScreen(LocalListScreen):
 
     def __init__(self) -> None:
         super().__init__()
-        self._items: list[FeedItem] = []  # 可搜的条目表（收藏 + 各流列表缓存，去重）
+        self._index = search.SearchIndex([], {})  # 可搜的条目表（收藏 + 各流列表缓存，去重）
         self._query = ""
         self._results: list[FeedItem] = []  # 当前关键词的命中（标题命中在前）
         self._loaded = False  # 条目表读完（挂载后异步读的一小段里还不算就位）
@@ -88,8 +88,8 @@ class SearchScreen(LocalListScreen):
         self.query_one("#search-input", Input).focus()
         self.app.sub_title = t("search.collecting")
         favorites = [it for _, it in self._tui.state.favorites()]
-        # 读几十个缓存文件（RSS 的还带全文）：放工作线程，别卡事件循环
-        self._items = await asyncio.to_thread(search.collect, favorites)
+        # 读几十个缓存文件（RSS 的还带全文）、顺手把正文剥成纯文本：放工作线程，别卡事件循环
+        self._index = await asyncio.to_thread(search.collect, favorites)
         self._loaded = True
         self._rerun()
 
@@ -115,8 +115,9 @@ class SearchScreen(LocalListScreen):
         self._rerun()
 
     def _rerun(self) -> None:
-        """关键词变了：重筛 + 回到首页重建。"""
-        self._results = search.search(self._items, self._query)
+        """关键词变了：重筛 + 回到首页重建。正文在读条目表时已经剥好（search.SearchIndex），
+        这一趟只是子串匹配，同步跑不卡输入。"""
+        self._results = search.search(self._index, self._query)
         self._rerender()
 
     def action_focus_results(self) -> None:

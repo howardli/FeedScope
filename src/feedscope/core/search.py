@@ -2,7 +2,8 @@
 
 数据层早就齐了——每个流的列表缓存是一份 JSON（≤60 流 × ≤200 条）、收藏是
 另一份，标题 / 作者 / 时间都在，RSS 与 Telegram 的正文还随条目缓存。这里只做
-两件事：把它们读成一份去重的条目表，以及按关键词筛。纯本地、零请求。
+两件事：把它们读成一份去重的条目表（顺手把正文剥成纯文本，见 SearchIndex），
+以及按关键词筛。纯本地、零请求。
 
 匹配规则：空白分隔的多个词全部命中才算（AND，大小写不敏感）；先看标题，
 标题不全中再看正文（只有 RSS / Telegram 带正文——HN / 知乎 / X / Reddit /
@@ -14,6 +15,7 @@ from __future__ import annotations
 import html as html_mod
 import re
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from feedscope.core import feed_cache
 from feedscope.core.models import FeedItem
@@ -34,7 +36,18 @@ def body_text(item: FeedItem) -> str:
     return md if isinstance(md, str) else ""
 
 
-def collect(favorites: Sequence[FeedItem]) -> list[FeedItem]:
+class SearchIndex(NamedTuple):
+    """可搜的条目表：去重后的条目 + 每条正文的纯文本（键 = (source, id)，已 casefold）。
+
+    正文在读表时剥好：读表本来就放在工作线程里（ui/screens/search），之后每敲
+    一个键的重筛只剩子串匹配。从前是重筛时现剥——RSS 的正文一篇 5-20KB，几十个
+    订阅的缓存每敲一个键就去一遍标签，全在事件循环线程上，搜索框跟着卡。"""
+
+    items: list[FeedItem]
+    bodies: dict[tuple[str, str], str]
+
+
+def collect(favorites: Sequence[FeedItem]) -> SearchIndex:
     """可搜的条目表：收藏快照在前（最全、永不淘汰），随后是全部列表缓存；
     同一 (source, id) 只留首次出现（RSS 的条目同时活在「全部」与单订阅流里）。"""
     items = list(favorites)
@@ -42,22 +55,22 @@ def collect(favorites: Sequence[FeedItem]) -> list[FeedItem]:
     for _source, _feed, cached in feed_cache.load_all():
         items.extend(it for it in cached if (it.source, it.id) not in seen)
         seen.update((it.source, it.id) for it in cached)
-    return items
+    return SearchIndex(items, {(it.source, it.id): body_text(it).casefold() for it in items})
 
 
-def search(items: Sequence[FeedItem], query: str) -> list[FeedItem]:
+def search(index: SearchIndex, query: str) -> list[FeedItem]:
     """关键词筛条目：标题命中的在前、正文命中的在后，各组按发布时间新→旧。"""
     terms = query.casefold().split()
     if not terms:
         return []
     by_title: list[FeedItem] = []
     by_body: list[FeedItem] = []
-    for it in items:
+    for it in index.items:
         title = it.title.casefold()
         if all(term in title for term in terms):
             by_title.append(it)
             continue
-        body = body_text(it).casefold()  # 标题不全中才取正文（取正文是这里唯一的花销）
+        body = index.bodies.get((it.source, it.id), "")  # 标题不全中才看正文
         if body and all(term in body for term in terms):
             by_body.append(it)
     def newest(it: FeedItem) -> float:

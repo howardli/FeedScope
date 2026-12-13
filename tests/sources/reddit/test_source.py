@@ -248,10 +248,11 @@ def test_feed_loader_stops_when_cursor_loops_back(monkeypatch: pytest.MonkeyPatc
 
 
 def test_listing_error_status_is_translated_not_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """429/5xx 的错误页不能当正常 HTML 进解析器（0 条会被首屏守卫误报成站点改版）。"""
+    """429/5xx 的错误页不能当正常 HTML 进解析器（0 条会被首屏守卫误报成站点改版）。
+    429 带 Retry-After 就一起带上：限流冷却的时长以它为准。"""
 
-    def route(req: FetchReq) -> tuple[int | None, str]:
-        return (429, "") if req.path == "/r/popular/" else (None, _page(LISTING_HTML))
+    def route(req: FetchReq) -> tuple[int | None, str, float | None]:
+        return (429, "", 75) if req.path == "/r/popular/" else (None, _page(LISTING_HTML), None)
 
     mock_tab(monkeypatch, route)
     _fake_login(monkeypatch)
@@ -259,6 +260,7 @@ def test_listing_error_status_is_translated_not_parsed(monkeypatch: pytest.Monke
         asyncio.run(get_source("reddit").open_feed("popular"))
     assert info.value.status == 429
     assert "429" in str(info.value)
+    assert info.value.retry_after == 75
 
 
 def test_open_feed_unknown_name_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

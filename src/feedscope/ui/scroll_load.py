@@ -8,7 +8,8 @@
   往下走、视口底边进了离底一屏的预取区也补
 - 一轮（load）= 取一批，等它量完再判，还差就接着取，直到不差 / 到头 / 停手 /
   到轮数上限。手动 Ctrl+N（manual）与滚动等自动触发（request）是同一条路，
-  只差宿主在拉空时出不出声
+  只差宿主在拉空时出不出声。一轮在途时到的预取触发不丢（记一笔，在途那轮收尾
+  的那次判定按预取量）
 - 自动补货在一批没进展之后停手（失败 / 拉空 / 一批全被过滤）：滚轮一格一个
   请求地敲一个坏掉的源毫无意义。手动按键、换 loader、换行集时重新上膛（resume）
 - 布局时序：刚挂上去的子部件要过一次布局才有高度，紧接着量会把它们当成 0 高。
@@ -21,7 +22,8 @@
   算在途：取一批之前先调宿主的 batch_pending 把「加载中」亮起来，滚到底立刻有动静
 - 一批撞上 429（宿主在 take_batch 里判，时长见 cooldown_for）→ 冷却：自动加载停
   这么多秒，到点自己续上（用户还在底部附近就不用按键）；冷却中按 Ctrl+N 不
-  立刻重试（那正是对方刚拒绝的），排到到点
+  立刻重试（那正是对方刚拒绝的），排到到点——到点时屏已被别的屏盖住就不执行
+  （同 request：没人看着的列表不取，回前台的 ScreenResume 会再请求）
 """
 
 from __future__ import annotations
@@ -168,6 +170,9 @@ class ScrollLoad:
         self._queued = False
         # 上一批发起的时刻（手动也算：自动批要跟它拉开间隔）
         self._last_batch_at: float | None = None
+        # 在途时到的预取触发（见 request）：在途那轮是按它自己被触发时的判据续拉的
+        # （首屏攒批不带预取语义），这次的预取语义记下来让它收尾的那次判定照办
+        self._pending_prefetch = False
         # 限流冷却到点时刻（time.monotonic）；冷却中的 Ctrl+N 排到到点
         self._cool_until = 0.0
         # 到点回调与这次冷却的身份：换 loader / 又被限一轮之后，旧回调迟到了凭它作废
@@ -195,15 +200,15 @@ class ScrollLoad:
         """请求补货：视口没铺满（或 prefetch 时底边进了预取区）且还拉得到，就起一轮。
 
         宿主在滚动、光标移动、视口改尺寸、上屏收尾时调。在途的一轮每批过后自己
-        会再量，这里不重复起；停手、冷却中、不在前台时不补：盖在上面的屏退场时
-        （ScreenResume）会再请求，而且此刻上屏会打扰人家刚写的标题 / 尾行。"""
-        if (
-            self._owner is None
-            or self._run is not None
-            or self._halted
-            or self.cooling() > 0
-            or not self._host.can_load()
-        ):
+        会再量，这里不重复起——但它是按触发它的那次的判据量的（首屏攒批不带预取
+        语义）：这次是预取触发的就记一笔，让在途那轮收尾的那次判定按预取量，不然
+        用户停在预取区里却没有东西在加载，要等下一次滚动才动。停手、冷却中、不在
+        前台时不补：盖在上面的屏退场时（ScreenResume）会再请求，而且此刻上屏会
+        打扰人家刚写的标题 / 尾行。"""
+        if self._run is not None:
+            self._pending_prefetch = self._pending_prefetch or prefetch
+            return
+        if self._owner is None or self._halted or self.cooling() > 0 or not self._host.can_load():
             return
         if self._host.exhausted() or not in_front(self._owner):
             return
@@ -253,6 +258,9 @@ class ScrollLoad:
         self._cool_manual = False
         self._cool_until = 0.0
         self._stop_cool_timer()
+        # 批间隔也不带过来：新 loader 的首批是刚刚才拿到的，紧跟它的第一批补货不等
+        # 上一个 loader 留下的间隔（首屏尽快出来，见 AUTO_BATCH_INTERVAL）
+        self._last_batch_at = None
 
     def rate_limited(self, seconds: float) -> None:
         """一批撞上 429（宿主在 take_batch 里判，时长见 cooldown_for）：自动补货
@@ -278,7 +286,11 @@ class ScrollLoad:
         await self._host.cooled_down()
         if self._cool_manual:
             self._cool_manual = False
-            self.manual(prefetch=True)
+            # 与 request 同一条规矩：屏被盖住就不取。用户已经开进了阅读屏 / 弹层，
+            # 这时往刚被限流的站点发请求、把失败 / 限流提示弹到人家正在读的屏上，
+            # 都是在替一个没人在看的列表干活；回前台的 ScreenResume 会再请求
+            if self._owner is not None and in_front(self._owner):
+                self.manual(prefetch=True)
         else:
             self.request(prefetch=True)
 
@@ -301,7 +313,8 @@ class ScrollLoad:
         两者只影响续拉按哪条判据、拉空时出不出声（出声与否在宿主的 take_batch）。
 
         在途时按了 Ctrl+N（manual 记的 _queued）：跑完接着取一批，在同一个 worker
-        里续——在途标记从头占到尾，等它的 wait_idle 不会在两批之间放人过去。"""
+        里续——在途标记从头占到尾，等它的 wait_idle 不会在两批之间放人过去。
+        那一批没进展（失败 / 拉空）时同样不丢：反馈照给，排队的这一下接着取。"""
         if self._run is not None or not self._host.can_load() or self._host.exhausted():
             return
         run: object = object()
@@ -311,11 +324,11 @@ class ScrollLoad:
             while True:
                 if not auto:
                     self._halted = False  # 手动重试：重新给自动补货上膛
-                if not await self._take(auto=auto):
+                if await self._take(auto=auto):
+                    await self.settle()
+                    await self._keep_going(prefetch=prefetch, run=run)
+                else:
                     self._no_progress()
-                    return
-                await self.settle()
-                await self._keep_going(prefetch=prefetch, run=run)
                 if not self._queued:
                     return
                 self._queued = False
@@ -329,6 +342,7 @@ class ScrollLoad:
             if self._run is run:
                 self._run = None
                 self._idle.set()
+                self._pending_prefetch = False  # 在途期间记的预取触发只对这一轮有效
 
     async def _take(self, *, auto: bool) -> bool:
         """取一批。先告诉宿主在途了，再等够最小间隔（见 AUTO_BATCH_INTERVAL）——
@@ -346,7 +360,7 @@ class ScrollLoad:
     def _no_progress(self) -> None:
         """一批没进展：自动补货停手。被限流的那批不算——冷却本身就是停手，到点
         宿主调过 rate_limited 之后，这里就还处在冷却中，由它接管；在途时按下的
-        Ctrl+N 也不丢，同样排到到点（这一轮就此收尾，没机会再续它）。"""
+        Ctrl+N 也不丢：限流排到冷却到点，普通失败 / 拉空则由 load 接着再取一批。"""
         if self.cooling() == 0:
             self._halted = True
         elif self._queued:
@@ -358,6 +372,9 @@ class ScrollLoad:
         for _ in range(_MAX_ROUNDS):
             if self._run is not run or not self._host.can_load() or self._host.exhausted():
                 return
+            # 在途期间到的预取触发（见 request）在这儿兑现：这一轮剩下的判定都按预取量
+            prefetch = prefetch or self._pending_prefetch
+            self._pending_prefetch = False
             if not self.needs(prefetch):
                 return
             if not await self._take(auto=True):

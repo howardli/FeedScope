@@ -17,6 +17,7 @@ from typing import Any
 
 from feedscope.core.browser import ChannelTab
 from feedscope.core.errors import LoginRequired, SourceError
+from feedscope.core.http import retry_after_value
 from feedscope.core.i18n import raw, t
 from feedscope.core.loaders import CommentLoader, DetailLoader, FeedLoader, dedup_append, dedup_by
 from feedscope.core.models import Answer, Comment, DetailDoc, FeedItem
@@ -26,6 +27,7 @@ from feedscope.sources.zhihu.parse import (
     parse_feed_item,
     parse_hot_list,
     parse_question_doc,
+    parse_rows,
 )
 
 # ---- 页面上下文 fetch（通道页签里执行的 JS：API 请求由真 Chrome 发出）----
@@ -73,6 +75,14 @@ async (roots) => {
 """.replace("__ZSE__", _X_ZSE_93)
 
 
+def _status_error(status: int, retry_after: float | None) -> SourceError:
+    """非 2xx 的 SourceError：状态码进结构化字段（UI 据它判语义，不从消息文本里猜），
+    响应带 Retry-After 就一起带上——限流冷却的时长以它为准（ui.scroll_load.cooldown_for）。"""
+    return SourceError(
+        t("errors.zhihu_api_status", status=status), status=status, retry_after=retry_after
+    )
+
+
 def _raise_compound_error(data: Any) -> None:
     """复合脚本（一次 evaluate 多请求）的返回自检：__status/__error 键转 SourceError。
 
@@ -88,7 +98,7 @@ def _raise_compound_error(data: Any) -> None:
             raise LoginRequired(
                 t("errors.zhihu_session_stale", label=t("sources.zhihu.label"), status=status)
             )
-        raise SourceError(t("errors.zhihu_api_status", status=status), status=status)
+        raise _status_error(status, retry_after_value(data.get("__retry_after")))
     if err := data.get("__error"):
         raise SourceError(t("errors.zhihu_api_failed", error=err))
 
@@ -127,11 +137,11 @@ async def _fetch_json(url: str, referrer: str | None = None, zse93: bool = False
     不传 = 页签自然 referer（评论用：通道页 URL）；信息流传对应页面 URL，
     与页面请求同形。401/403 的语义转译归 _api_json/调用方。
     """
-    status, body = await _tab.fetch(
+    status, body, retry_after = await _tab.fetch(
         url, source=t("sources.zhihu.label"), headers=_headers(zse93), referrer=referrer
     )
     if status:
-        raise SourceError(t("errors.zhihu_api_status", status=status), status=status)
+        raise _status_error(status, retry_after)
     # 顶层不是 JSON 对象（登录墙 HTML 等）由 ChannelTab.fetch 统一报结构异常
     return body or {}
 
@@ -154,6 +164,7 @@ async def _comment_page(url: str) -> tuple[list[Comment], str, bool]:
     except SourceError as exc:
         _reauth_if_stale(exc)  # 401/403 = 登录态失效（评论首页与每页翻页同语义）
         raise
+    rows = parse_rows(data)  # 数组里混进的非对象元素不参与（parse 层同款）
 
     def _gap(r: dict[str, Any]) -> int:
         if r.get("is_delete"):
@@ -166,13 +177,13 @@ async def _comment_page(url: str) -> tuple[list[Comment], str, bool]:
             "offset": r.get("child_comment_next_offset") or "",  # 空 = 从头拉
             "seen": [str(k.get("id")) for k in r.get("child_comments") or []],
         }
-        for r in data.get("data") or []
+        for r in rows
         if _gap(r) >= 1
     ]
     if pending:
         try:
             filled: dict[str, Any] = await _tab.eval(_COMPLETE_CHILDREN_JS, pending) or {}
-            for r in data.get("data") or []:
+            for r in rows:
                 kids = filled.get(str(r.get("id")))  # JS 侧对象键恒为字符串，无须回退原值
                 if kids:
                     r.setdefault("child_comments", []).extend(kids)
@@ -270,7 +281,11 @@ async ([metaUrl, feedsUrl, referer]) => {
       const headers = { "x-requested-with": "fetch" };
       if (with93) headers["x-zse-93"] = "__ZSE__";
       const r = await fetch(u, { headers, credentials: "include", referrer: referer });
-      if (!r.ok) return { __status: r.status };
+      if (!r.ok) {
+        // same __status / __retry_after convention as ChannelTab.fetch
+        const ra = r.headers.get("Retry-After");
+        return ra ? { __status: r.status, __retry_after: ra } : { __status: r.status };
+      }
       return await r.json();
     } catch (e) { return { __error: String(e) }; }
   };
@@ -339,9 +354,7 @@ class ZhihuApiFeedLoader(FeedLoader):
         self._next = paging.get("next") or ""
         if not self._next or paging.get("is_end"):
             self._done = True
-        return dedup_append(
-            self.items, self._seen, (parse_feed_item(r) for r in data.get("data") or [])
-        )
+        return dedup_append(self.items, self._seen, (parse_feed_item(r) for r in parse_rows(data)))
 
 
 class ZhihuQuestionLoader(DetailLoader):

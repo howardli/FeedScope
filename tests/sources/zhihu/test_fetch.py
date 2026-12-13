@@ -371,6 +371,31 @@ def test_comments_loader_429_is_raised_for_cooldown(monkeypatch) -> None:
     asyncio.run(loader.close())
 
 
+def test_rate_limited_error_carries_retry_after(monkeypatch) -> None:
+    """通道页签带回的 Retry-After 进 SourceError.retry_after：限流冷却的时长以它为准
+    （与 httpx 同一条约定）。单请求（ChannelTab.fetch）与开题复合脚本两条路都带。"""
+    from feedscope.sources.zhihu import fetch as zf
+
+    loader = _open_loader(monkeypatch, FakePage())
+    cm = asyncio.run(loader.open_comments(0))
+    zf._tab._on_fetch = lambda req: (429, None, 90)  # 翻页撞 429，对方说 90 秒后再来
+    with pytest.raises(SourceError) as caught:
+        asyncio.run(cm.load_more())
+    assert caught.value.status == 429 and caught.value.retry_after == 90
+    asyncio.run(cm.close())
+    asyncio.run(loader.close())
+
+    page = FakePage()
+    page._open_payload = {
+        "meta": {"__status": 429, "__retry_after": "60"},
+        "feeds": _feeds_top(),
+    }
+    monkeypatch.setattr("feedscope.sources.zhihu.fetch._tab", _tab_for(page))
+    with pytest.raises(SourceError) as caught:
+        asyncio.run(open_question("123"))
+    assert caught.value.status == 429 and caught.value.retry_after == 60
+
+
 def test_comments_loader_other_page_failure_stays_retryable(monkeypatch) -> None:
     """429 之外的失败照旧不判死（吞成空批，滚动 / Ctrl+N 可重试）——只放行限流一种。"""
     from feedscope.sources.zhihu import fetch as zf
@@ -586,6 +611,41 @@ def test_api_feed_loader_empty_page_keeps_going(monkeypatch) -> None:
     loader = ZhihuApiFeedLoader("first", "https://www.zhihu.com/")
     assert asyncio.run(loader.load_more()) == []
     assert not loader.done and loader.items == []
+
+
+def test_api_feed_loader_skips_dirty_elements(monkeypatch) -> None:
+    """data 数组里混进 null / 字符串（站点漂移）：整条跳过，好条目照常进列表——修复前
+    parse_feed_item 对 None 调 .get 抛裸的 AttributeError，整批当成无名技术异常失败。"""
+
+    async def _fake(url: str, referer: str) -> dict:
+        return _rec_page([None, "oops", _answer_item(1, 9)], is_end=True)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("feedscope.sources.zhihu.fetch._api_json", _fake)
+    loader = ZhihuApiFeedLoader("first", "https://www.zhihu.com/")
+    assert [it.id for it in asyncio.run(loader.load_more())] == ["question/1"]
+
+
+def test_comment_page_skips_dirty_rows(monkeypatch) -> None:
+    """评论页的 data 里混进 null / 字符串：取数层扫数组算子回复缺口时不被脏元素绊倒
+    （修复前 _gap(r) 对 None 调 .get 抛 AttributeError）。"""
+    page = FakePage()
+
+    def dirty_page() -> dict:
+        return {
+            "data": [
+                None,
+                "oops",
+                {"id": 5, "author": {"name": "甲"}, "content": "好评论", "child_comments": []},
+            ],
+            "paging": {"is_end": True, "next": ""},
+        }
+
+    page._cm_api_page = dirty_page  # type: ignore[method-assign]
+    _open_loader(monkeypatch, page)
+    comments, _next, is_end = asyncio.run(
+        zhihu_fetch._comment_page("https://www.zhihu.com/api/v4/comment_v5/answers/1/root_comment")
+    )
+    assert [c.author for c in comments] == ["甲"] and is_end
 
 
 # ---- 常驻通道页签（生命周期归 test_channel.py；这里只验知乎专属的登录墙钩子）----

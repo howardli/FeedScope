@@ -288,6 +288,68 @@ def test_queued_manual_at_the_end_answers_no_more() -> None:
     asyncio.run(run())
 
 
+def test_queued_ctrl_n_survives_a_failed_batch() -> None:
+    """在途的那批普通失败（没被限流）：排队的 Ctrl+N 不丢——反馈照给（宿主的事），
+    同一轮里接着再取一批；再失败就停手，不会没完没了。"""
+    gate = asyncio.Event()
+    host = Gated([None, 10], [gate], content=0, view=10)
+    engine = ScrollLoad(host, None, group="test")
+
+    async def run() -> None:
+        task = asyncio.create_task(engine.load(auto=True))
+        while host.gates:  # 第一批卡在闸上
+            await asyncio.sleep(0)
+        engine.manual()
+        gate.set()  # 这一批失败
+        await asyncio.wait_for(task, 1)
+
+    asyncio.run(run())
+    assert host.takes == 2 and host.auto_flags == [True, False], "排队的那下按键接着取了一批"
+    assert host.content == 10 and not engine.halted and not engine.busy
+
+    # 连排队的重试也失败：取过两次就停，没有第三下
+    gate = asyncio.Event()
+    host = Gated([None, None], [gate], content=0, view=10)
+    engine = ScrollLoad(host, None, group="test")
+
+    async def run_again() -> None:
+        task = asyncio.create_task(engine.load(auto=True))
+        while host.gates:  # 第一批卡在闸上
+            await asyncio.sleep(0)
+        engine.manual()
+        gate.set()  # 重试的那一批没有闸，直接失败
+        await asyncio.wait_for(task, 1)
+
+    asyncio.run(run_again())
+    assert host.takes == 2 and engine.halted and not engine.busy, "重试也失败：停手，等下一次按键"
+
+
+def test_prefetch_request_during_a_run_is_not_lost() -> None:
+    """不带预取语义的一轮在途（首屏攒批）时滚进了预取区：这次触发不能丢——在途那轮
+    收尾的那次判定按预取量。修复前 request 见在途直接返回，用户停在预取区里却没有
+    东西在加载，要等下一次滚动才动。"""
+    # 一批正好铺满视口；铺满后离底 0 行 = 在预取区里
+    host = Gated([10, 10], [], content=0, view=10)
+    engine = ScrollLoad(host, FakeOwner(), group="test")
+
+    async def run(triggered: bool) -> int:
+        host.batches, host.content, host.takes = [10, 10], 0, 0
+        gate = asyncio.Event()
+        host.gates = [gate]
+        task = asyncio.create_task(engine.load(auto=True))  # 触发它的是「没铺满」
+        while host.gates:  # 第一批卡在闸上
+            await asyncio.sleep(0)
+        if triggered:
+            engine.request(prefetch=True)  # 第一批还在途：用户滚到了底
+        gate.set()
+        await asyncio.wait_for(task, 1)
+        return host.takes
+
+    assert asyncio.run(run(triggered=True)) == 2, "收尾那次判定按预取量：接着取了一批"
+    assert asyncio.run(run(triggered=False)) == 1, "没有预取触发：铺满就收尾（判定没被放宽）"
+    assert not engine._pending_prefetch, "记下的触发随那一轮作废，不留给下一轮"
+
+
 # ---- 节流：相邻两批自动请求的最小间隔 ----
 
 
@@ -387,6 +449,32 @@ def test_manual_and_in_memory_batches_are_not_throttled(monkeypatch) -> None:
     host.content = 0
     asyncio.run(engine.load(auto=True))
     assert host.takes == 8 and len(waits) == 4, "翻页不发请求：连拉不再等"
+
+
+def test_reset_clears_the_batch_interval(monkeypatch) -> None:
+    """换了 loader（reset：刷新 / 换目标）：紧跟新首批的那一批补货不等上一个 loader
+    留下的批间隔——首屏尽快出来（见 AUTO_BATCH_INTERVAL 的「紧跟首载的第一批不等」）。"""
+    monkeypatch.setattr(scroll_load, "AUTO_BATCH_INTERVAL", 5)
+    waits: list[float] = []
+    real = asyncio.sleep
+
+    async def spy(delay: float) -> None:  # 只记不睡：间隔是 5 秒
+        if delay > 0:
+            waits.append(delay)
+        await real(0)
+
+    monkeypatch.setattr(asyncio, "sleep", spy)
+    host = FakeHost([10] * 4, content=40, view=34)  # 已铺满：load 仍会取触发的那一批
+    engine = ScrollLoad(host, FakeOwner(), group="test")
+    asyncio.run(engine.load())  # 上一个 loader 的一批刚发出去
+    assert host.takes == 1 and waits == []
+
+    engine.reset()  # 换了 loader
+    asyncio.run(engine.load(auto=True))
+    assert host.takes == 2 and waits == [], "新 loader 的第一批补货立刻发"
+
+    asyncio.run(engine.load(auto=True))  # 同一个 loader 的下一批：间隔照旧要等
+    assert host.takes == 3 and len(waits) == 1
 
 
 # ---- 限流冷却：429 不是失败，是对方让等 ----
@@ -494,6 +582,29 @@ def test_ctrl_n_pressed_before_the_rejected_batch_lands_is_deferred_too() -> Non
     engine._cool_until = 0.0
     asyncio.run(owner.timers[0][1]())
     assert owner.started == 1, "到点补上排队的按键"
+
+
+def test_deferred_ctrl_n_is_dropped_when_the_screen_gets_covered() -> None:
+    """冷却中按了 Ctrl+N，到点前用户开进了阅读屏：排队的那一下不再执行——同 request，
+    没人看着的列表不取（不往刚被限流的站点发请求，提示也不弹到人家正在读的屏上）；
+    回前台的 ScreenResume 会再请求。宿主的冷却提示照撤。"""
+    owner = FakeOwner()
+    host = FakeHost([10] * 5, content=8, view=34)
+    engine = ScrollLoad(host, owner, group="test")
+    engine.rate_limited(30)
+    engine.manual()  # 冷却中按键：排到到点
+    assert owner.started == 0
+    owner.app.screen = object()  # 到点前：别的屏盖了上来
+    engine._cool_until = 0.0
+    asyncio.run(owner.timers[0][1]())
+    assert host.cooled_calls == 1, "宿主的冷却提示照撤"
+    assert owner.started == 0, "屏被盖住：排队的那下不执行"
+
+    owner.app.screen = owner  # 回到前台：没人按键的话按几何自己续（request 的规矩）
+    engine.rate_limited(30)
+    engine._cool_until = 0.0
+    asyncio.run(owner.timers[1][1]())
+    assert owner.started == 1, "在前台：到点照常续上"
 
 
 def test_reset_forgets_the_cooldown_but_resume_does_not() -> None:

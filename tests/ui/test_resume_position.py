@@ -216,6 +216,48 @@ async def _switch_source_and_feed(app, pilot) -> None:
     assert app.main.current_feed == "other" and _selected(app) == "other-i0"
 
 
+class HangingCloseLoader(StaticFeedLoader):
+    """第一次 close() 永不返回：换流时旧 loader 迟迟不放手，刷新停在关旧页签这一步——
+    屏上还是旧流的内容与选中，新行集的选中报不上来（退出时第二次 close 照常放手，
+    卡着的那次随 worker 组一起取消）。"""
+
+    def __init__(self, items) -> None:
+        super().__init__(items)
+        self.closes = 0
+
+    async def close(self) -> None:
+        self.closes += 1
+        if self.closes == 1:
+            await asyncio.Event().wait()  # 永不置位
+
+
+def test_quitting_right_after_a_feed_switch_saves_no_borrowed_item(monkeypatch) -> None:
+    """换了流、新行集的选中还没报上来就退出：旧流的选中镜像不能存到新流名下——存了
+    的话下次启动在新流里按这个 id 找，id 在别的流里也存在时（RSS 的「全部」与单订阅
+    共用条目）就落到一条不相干的行上。镜像带着出处，save 只认当前流的。"""
+
+    async def open_feed(self, name: str) -> FeedLoader:
+        return HangingCloseLoader([self._item(name, n) for n in (*self.arrived, *_BASE_IDS)])
+
+    monkeypatch.setattr(ResumeSource, "open_feed", open_feed)
+
+    async def act(app, pilot) -> None:
+        await pilot.press("down")
+        assert _selected(app) == "main-i1"
+        await app.main.action_select_feed(1)  # 切到副流（刷新在 worker 里，不等它）
+
+        def stuck() -> bool:
+            return app.main.current_feed == "other" and _selected(app) == "main-i1"
+
+        assert await settle(pilot, stuck, timeout=1), "刷新卡在关旧 loader：屏上还是主流的内容与选中"
+
+    with _sources(ResumeSource):
+        asyncio.run(_session(act))
+        assert ReadState().last_position() == {"source": "ka", "feed": "other", "id": ""}, (
+            "新流还没有选中：不拿旧流的那条顶上"
+        )
+
+
 def test_opening_an_item_records_the_position_right_away() -> None:
     """打开条目 = 「我在读这儿」：当场记下（随标已读的落盘写出），异常退出也丢不了。"""
     with _sources(ResumeSource):

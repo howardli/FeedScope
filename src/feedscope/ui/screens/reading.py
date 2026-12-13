@@ -7,7 +7,8 @@
 - PagedReadingScreen（loader 驱动的分页阅读屏，detail.py / answer.py）：
   「首批 → 滚动加载增量」的动线机械件——滚动加载的宿主契约（引擎与主列表
   共用，在 ui/scroll_load.py：没铺满视口就续拉，滚近底部预取）、Ctrl+N 分派
-  （手动出口；首载失败态转重试）、取一批的陈旧 loader 守卫与尾行状态机
+  （手动出口；首载失败态转重试，首载撞的是限流则进冷却、到点自己重走首载）、
+  取一批的陈旧 loader 守卫与尾行状态机
   （到头 → EOF 标记，没到头 → 加载预告）、←/→ 换目标的取消在途 / 换出旧
   loader / 压暗旧内容等新内容到手再换。DetailLoader 与 Comment 同形
   （load_more/done/close），问题屏与回答屏各自的翻页机械件在这里唯一实现。
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import math
 from abc import abstractmethod
 from collections.abc import Sequence
@@ -50,11 +52,13 @@ from feedscope.ui.layout import RESIZE_DEBOUNCE, md_body_width
 from feedscope.ui.markup import escape
 from feedscope.ui.screens.help import push_help
 from feedscope.ui.screens.links import LinkPickerScreen
-from feedscope.ui.scroll_load import ScrollLoad, child_heights, cooldown_for
+from feedscope.ui.scroll_load import ScrollLoad, child_heights, cooldown_for, in_front
 from feedscope.ui.widgets import ReadingBody, ViewResized, ViewScrolled
 
 if TYPE_CHECKING:
     from feedscope.ui.app import FeedScopeApp  # 运行时导入会与 app.py 成环
+
+logger = logging.getLogger(__name__)
 
 
 def divider() -> Static:
@@ -243,7 +247,10 @@ class ReadingScreen(Screen[None]):
         try:
             await self._render_doc()
         except Exception:
-            return  # 屏幕正在被关闭：放弃重排
+            # 屏幕正在被关闭：放弃重排（不让收尾期的异常冒成崩溃）。别的渲染错误也会
+            # 落在这里——记一笔，日志里查得到，不至于「屏空了却什么线索都没有」
+            logger.debug("re-layout abandoned (the screen is closing)", exc_info=True)
+            return
         self._render_done()  # 重排后的折行宽才是当前有效宽
         # 重排后恢复阅读位置（内容高度要等一次刷新才更新，故延后滚动）
         body.call_after_refresh(body.scroll_to, y=scroll_y, animate=False)
@@ -289,8 +296,9 @@ class PagedReadingScreen(ReadingScreen):
       （拿相邻目标、边界反馈文案、收下目标重走首载）
 
     契约：self.loader 是本屏的翻页 loader（None = 首载失败或在途，Ctrl+N
-    转重试）；_exhausted 只由本层的尾行状态机与子类首载置位。楼层词 _unit
-    与词汇表键位文案来自源声明（Source 的 *_unit_label）。
+    转重试——首载撞的是限流时冷却中不重试，到点屏在前台就自己重走首载，见
+    _note_first_load_failure）；_exhausted 只由本层的尾行状态机与子类首载置位。
+    楼层词 _unit 与词汇表键位文案来自源声明（Source 的 *_unit_label）。
     """
 
     _worker_group: ClassVar[str]  # 本屏取数 worker 的组名（两个子类各声明，无默认）
@@ -419,6 +427,11 @@ class PagedReadingScreen(ReadingScreen):
             return
         if self.loader is None:
             # 首载失败（或还在途）时 Ctrl+N = 原地重试：比起 Esc 退出再进，动线不断
+            if (left := self.fill.cooling()) > 0:
+                # 首载撞的是限流：冷却中按它不立刻重发（那正是对方刚拒绝的请求），只说
+                # 还要等多久——到点屏在前台就自己重走首载（见 cooled_down），不必再按键
+                feedback.info(self.app, t("feedback.rate_limited_wait", n=math.ceil(left)))
+                return
             self.run_worker(self._retry(), group=self._worker_group, exclusive=True)
             return
         # 平时正文自己加载（没铺满视口续拉、滚近底部预取），这个键留作手动出口：
@@ -452,6 +465,23 @@ class PagedReadingScreen(ReadingScreen):
     def exhausted(self) -> bool:
         return self.loader is None or self._exhausted
 
+    def _note_first_load_failure(self, exc: Exception) -> bool:
+        """首载失败是不是限流：是就进冷却并回 True（调用方不再报「加载失败」的错误
+        toast——提示在这里给过：请求太频繁，N 秒后自动重试）；不是限流回 False。
+
+        与滚动加载是同一套协议（见 ScrollLoad.rate_limited 与 cooldown_for）：被
+        429 拒绝的首载不该被 Ctrl+N 立刻重发一遍——冷却中按键只说还要等多久，
+        到点屏在前台就自己重走首载（见 action_more / cooled_down）。"""
+        seconds = cooldown_for(exc)
+        if seconds is None:
+            return False
+        self.fill.rate_limited(seconds)
+        feedback.info(
+            self.app,
+            t("feedback.rate_limited", source=self.source.label_text, n=math.ceil(seconds)),
+        )
+        return True
+
     def remote_pages(self) -> bool:
         """翻页要不要发请求：一次拿全、内存里切片的 loader（HN / V2EX / RSS /
         Telegram 的楼层与评论）连拉补满不必节流。没声明标记的 loader 按要发请求
@@ -461,7 +491,15 @@ class PagedReadingScreen(ReadingScreen):
 
     async def cooled_down(self) -> None:
         """限流冷却结束：尾行换回常规状态（加载预告 / EOF 标记）。整屏重排的半路上
-        （_settled）不动——重排自己的渲染会按当前状态挂尾行。"""
+        （_settled）不动——重排自己的渲染会按当前状态挂尾行。
+
+        冷却来自首载（loader 还没有）：屏在前台就自己重走首载——到点自动续上，
+        与翻页同一套语义；被盖住时不重试（同 request：没人看着不取），回前台后
+        Ctrl+N 照常重试。"""
+        if self.loader is None:
+            if in_front(self):
+                self.run_worker(self._retry(), group=self._worker_group, exclusive=True)
+            return
         if self._settled:
             await self._mount_tail()
 

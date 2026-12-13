@@ -75,8 +75,9 @@ _version: str | None = None  # 进程级缓存（页面响应顺手更新，403 
 
 async def _raw_fetch(
     url: str, accept: str, version: str | None, *, source: str
-) -> tuple[int | None, str]:
-    """一次通道 fetch -> (HTTP 状态码或 None, HTML 正文)；解包/报错/样本落盘见 ChannelTab.fetch。
+) -> tuple[int | None, str, float | None]:
+    """一次通道 fetch -> (HTTP 状态码或 None, HTML 正文, Retry-After 秒数或 None)；
+    解包/报错/样本落盘见 ChannelTab.fetch。
 
     状态码原样上交（403 的自愈决策在 _get_html），成功时正文连同状态码
     一起返回——收割路径要 403 页不炸，取数路径才转错误。手动头只有
@@ -86,8 +87,10 @@ async def _raw_fetch(
     if version:
         headers["x-reddit-client-version"] = version
         headers["x-reddit-retry"] = "attempt=0, max=2"
-    status, body = await _tab.fetch(url, source=source, headers=headers, as_text=True)
-    return status, (body or "")
+    status, body, retry_after = await _tab.fetch(
+        url, source=source, headers=headers, as_text=True
+    )
+    return status, (body or ""), retry_after
 
 
 async def _harvest_version() -> None:
@@ -98,7 +101,9 @@ async def _harvest_version() -> None:
     """
     global _version
     try:
-        _, body = await _raw_fetch(f"{_API}/r/popular/", _HTML_ACCEPT, None, source="Reddit")
+        _, body, _retry_after = await _raw_fetch(
+            f"{_API}/r/popular/", _HTML_ACCEPT, None, source="Reddit"
+        )
     except SourceError:
         return  # 收割失败保留旧值（可能是网络抖动，不是版本问题）
     if m := _VERSION_RE.search(body):
@@ -111,22 +116,27 @@ async def _get_html(url: str, *, source: str, partial: bool = False) -> str:
     if partial and not _version:
         await _harvest_version()  # partial 必须带版本头：先割再用（空头发必 403）
     accept = _PARTIAL_ACCEPT if partial else _HTML_ACCEPT
-    status, body = await _raw_fetch(url, accept, _version if partial else None, source=source)
+    status, body, retry_after = await _raw_fetch(
+        url, accept, _version if partial else None, source=source
+    )
     if status in (401, 403):
         if partial:  # 版本头是 partial 独有的变量：轮换过就新头原址重试一次
             saved = _version
             await _harvest_version()
             if _version and _version != saved:
-                status, body = await _raw_fetch(url, accept, _version, source=source)
+                status, body, retry_after = await _raw_fetch(url, accept, _version, source=source)
         if status:
             raise SourceError(
                 t("errors.reddit_status_login", source=source, status=status), status=status
             ) from None
     if status is not None:
         # 401/403 之外的失败状态（429 限流 / 5xx）：错误页不能当正常 HTML 进解析器
-        # ——解析出 0 条会被首屏守卫误报成「站点可能已改版」
+        # ——解析出 0 条会被首屏守卫误报成「站点可能已改版」。429 带 Retry-After
+        # 就带上：限流冷却的时长以它为准（ui.scroll_load.cooldown_for）
         raise SourceError(
-            t("errors.reddit_status", source=source, status=status), status=status
+            t("errors.reddit_status", source=source, status=status),
+            status=status,
+            retry_after=retry_after,
         ) from None
     if not partial and (m := _VERSION_RE.search(body)):
         _version = m.group(0)  # 服务端把版本织进每个页面：顺手收割，首批 partial 免一次专割

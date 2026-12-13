@@ -40,6 +40,23 @@ def test_links_in_lists_inline_links_in_order_without_duplicates() -> None:
     assert links_in("") == []
 
 
+def test_links_in_keeps_links_whose_quoted_title_has_parentheses() -> None:
+    """引号里的标题带括号（html2text 把 <a title="…（注）"> 的 title 原样放进引号里）：
+    链接整条还在。修复前标题只认到第一个「)」，这种链接在链接选择器里整条漏掉——
+    正文里看得见、鼠标点得动，键盘却跟不上。"""
+    md = (
+        '见 [文档](https://e.com/doc "标题（带括号）") 与 [笔记](https://e.com/note \'a (b) c\')\n'
+        "[普通](https://e.com/plain \"没有括号\")\n"
+        '括号不成对的走宽松那条 [坏](https://e.com/bad "a (b")，照旧认得出\n'
+    )
+    assert links_in(md) == [
+        ("文档", "https://e.com/doc"),
+        ("笔记", "https://e.com/note"),
+        ("普通", "https://e.com/plain"),
+        ("坏", "https://e.com/bad"),
+    ]
+
+
 class LinkedSource(Source):
     """详情正文带几个链接：@提及 / 图片 / 重复的图片地址 / 锚点。"""
 

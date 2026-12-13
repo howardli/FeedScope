@@ -26,6 +26,8 @@ from feedscope.ui.screens.detail import DetailScreen
 from feedscope.ui.widgets import ReadingBody
 from tests.support.stubs import (
     PagedDetailLoader,
+    StubCommentsLoader,
+    StubDetailLoader,
     StubSource,
     StubSourceShort,
     short_answer,
@@ -305,6 +307,83 @@ def test_answer_screen_switches_floor_in_one_frame(stub_registry) -> None:
             assert answer.index == 1 and not answer._switching
             assert len(_titles(answer)) == 1 and _titles(answer) != before, "新内容换上，旧的摘掉"
             assert not any("switching" in names for names in dimmed), "没压暗过"
+
+    asyncio.run(run())
+
+
+def test_switching_floor_while_comments_load_leaves_one_status_line(
+    stub_registry, monkeypatch
+) -> None:
+    """评论还在加载时按 → 换楼层：屏上压暗的旧内容里有一行「评论加载中」占位，新内容
+    自己也带一行——两行并存的那一帧不能撞 id（修复前撞 DuplicateIds，异常冒出
+    run_test，整个 TUI 退出）。所以状态行不带 id，寻址走类名。"""
+    gate = asyncio.Event()
+    inner = StubDetailLoader.open_comments
+
+    async def gated(self, index: int) -> StubCommentsLoader:
+        await gate.wait()
+        return await inner(self, index)
+
+    monkeypatch.setattr(StubDetailLoader, "open_comments", gated)
+
+    async def run() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=SIZE) as pilot:
+            await _open_detail(pilot, app, items=3)
+            await pilot.press("enter")
+            answer = app.screen
+            assert await settle(
+                pilot, lambda: isinstance(answer, AnswerScreen) and answer._rendered
+            ), "回答屏上屏"
+            assert isinstance(answer, AnswerScreen)
+            assert answer.loader is None, "评论还在加载（闸门没放行）"
+            assert len(answer.query(".cm-status")) == 1, "占位行在屏上"
+
+            await pilot.press("right")
+            assert answer.index == 1 and not answer._switching
+            await asyncio.sleep(0.4)  # 旧内容的摘除是异步落地的
+            await pilot.pause()
+            assert len(_titles(answer)) == 1 and len(answer.query(".cm-status")) == 1, (
+                "换上来的新内容带着自己那一行占位，旧内容的摘掉了"
+            )
+
+            gate.set()
+            assert await settle(pilot, lambda: answer.loader is not None), "评论到了"
+            await asyncio.sleep(0.4)
+            await pilot.pause()
+            assert not answer.query(".cm-status"), "评论上屏后占位行摘掉"
+
+    asyncio.run(run())
+
+
+def test_switching_floor_after_comments_failed_to_load(stub_registry, monkeypatch) -> None:
+    """评论首载失败的失败行与加载占位是同一个寻址类名：带着它换楼层同样不能撞。"""
+    calls = {"n": 0}
+
+    async def flaky(self, index: int) -> StubCommentsLoader:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SourceError("评论接口 403")
+        return StubCommentsLoader()
+
+    monkeypatch.setattr(StubDetailLoader, "open_comments", flaky)
+
+    async def run() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=SIZE) as pilot:
+            await _open_detail(pilot, app, items=3)
+            await pilot.press("enter")
+            answer = app.screen
+            assert await settle(pilot, lambda: isinstance(answer, AnswerScreen))
+            assert isinstance(answer, AnswerScreen)
+            assert await settle(pilot, lambda: answer._comments_error is not None), "首载失败"
+            failed = str(answer.query_one(".cm-status", Static).content)
+            assert "评论加载失败" in failed
+
+            await pilot.press("right")
+            assert answer.index == 1 and not answer._switching
+            assert await settle(pilot, lambda: answer.loader is not None), "下一层的评论照常加载"
+            assert calls["n"] == 2 and answer._comments_error is None
 
     asyncio.run(run())
 

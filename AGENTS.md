@@ -115,7 +115,8 @@ cli ──► commands ──► services ──► sources ──► core
   （`FeedFlow.fill`）、详情屏楼层与回答屏评论（`PagedReadingScreen.fill`）都只是它的宿主：
   回答「能不能取、到没到头、内容多高、取一批」。触发（滚动 / 光标 / 改尺寸 / 重排收尾 /
   回前台）一律 `request`，取数上屏与 Ctrl+N（`manual`）同一条路。Ctrl+N 留作手动出口；
-  自动补货在失败 / 拉空 / 一批全被过滤后停手，`resume` 重新上膛
+  自动补货在失败 / 拉空 / 一批全被过滤后停手，`resume` 重新上膛；一轮在途时到的预取
+  触发不丢（引擎记一笔，那轮收尾的判定按预取量）
 - 条目列表是虚拟列表（`ui/virtual_list.py`）：行是数据（`list_render.Row`）不是部件，
   只画视口里那几行——开销不随行数增长，几千行也一次全量进列表（收藏 / 搜索不再分页）。
   换行集 / 追加 / 标记同步完成，没有「挂一半」的中间态；行高即知即得。断言列表时读行
@@ -130,11 +131,14 @@ cli ──► commands ──► services ──► sources ──► core
 - 在途提示不等批间隔：引擎取一批前先调宿主的 `batch_pending`（主列表写状态行、
   阅读屏挂尾行加载行），再等间隔——排在等间隔之后的话，滚到底先愣一秒多才有动静
 - 自动补货不给人手添乱，也不给对方站点添乱：相邻两批自动补货至少隔
-  `AUTO_BATCH_INTERVAL`（1.5 秒）——紧跟首载的第一批补货不等（首屏尽快出来），手动
-  Ctrl+N 与 `in_memory` 的 loader（翻页不发请求）也不受限；一批撞上 429（宿主用 `cooldown_for` 认：按 Retry-After，没有就固定
-  30 秒）不算失败——`rate_limited` 进冷却，状态行 / 尾行换成暂停提示，到点自动续上，
-  冷却中的 Ctrl+N 排到到点。换了 loader（刷新 / 换目标）用 `reset` 连冷却一起翻篇；
-  只换行集（`resume`）不清冷却
+  `AUTO_BATCH_INTERVAL`（1.5 秒）——紧跟首载的第一批补货不等（首屏尽快出来；换了 loader
+  走 `reset`，上一个 loader 留下的间隔也不带过来），手动 Ctrl+N 与 `in_memory` 的 loader
+  （翻页不发请求）也不受限；一批撞上 429（宿主用 `cooldown_for` 认：按 Retry-After，没有就
+  固定 30 秒）不算失败——`rate_limited` 进冷却，状态行 / 尾行换成暂停提示，到点自动续上，
+  冷却中的 Ctrl+N 排到到点（到点时屏已被盖住就不执行，同 `request`：回前台的 ScreenResume
+  再请求）。阅读屏的首载撞上 429 也走这一套（`_note_first_load_failure`：冷却中 Ctrl+N 只说
+  还要等多久，到点屏在前台就自己重走首载）。换了 loader（刷新 / 换目标）用 `reset` 连冷却
+  一起翻篇；只换行集（`resume`）不清冷却
 - 阅读屏正文里别挂天生 0 高的部件（空正文走 `reading.body_markdown` 不出部件）：等布局
   靠「子部件全都量到高度」判断做没做完
 - Header 副标题是全局的：主屏的状态行只经 `FeedFlow._set_status` 写（先记账、
@@ -147,7 +151,8 @@ cli ──► commands ──► services ──► sources ──► core
 - 阅读屏 ←/→ 换篇不清屏：旧内容压暗（`ReadingBody.switching`）留到新内容到手，经
   `_replace_body` 一次换上（中间不留空帧）。在途时屏上是上一篇、字段里是下一篇——对
   「正在读的这一篇」的动作（收藏 / 复制 / 打开 / 换已读 / 取链接 / 加载更多 / Enter）
-  一律先过 `_guard_switching`；正文部件不带 id（换的那一帧新旧并存）
+  一律先过 `_guard_switching`；正文部件不带 id——回答屏的评论状态行也不带，寻址走类名
+  （换的那一帧新旧并存，带 id 就撞 `DuplicateIds`、整个 TUI 带着异常退出）
 
 **注释与测试**
 

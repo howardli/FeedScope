@@ -9,14 +9,27 @@
 
 from __future__ import annotations
 
+import re
+
 from feedscope.core import http
 from feedscope.core.config import Subscription
+from feedscope.core.errors import SourceError
+from feedscope.core.i18n import t
 from feedscope.core.loaders import FeedLoader, dedup_append
 from feedscope.core.models import FeedItem
 from feedscope.core.source import merge_feeds
 from feedscope.sources.telegram.parse import parse_channel_html
 
 _SITE = "https://t.me/s"
+
+# 帖子号 = data-post（「频道/编号」）的数字尾巴
+_POST_NO_RE = re.compile(r"(\d+)$")
+
+
+def _before_cursor(items: list[FeedItem]) -> int | None:
+    """下一页的 before 游标：这批里最小的帖子号；一条都认不出数字尾巴回 None。"""
+    numbers = [int(m.group(1)) for it in items if (m := _POST_NO_RE.search(it.id))]
+    return min(numbers) if numbers else None
 
 
 async def fetch_channel_html(name: str, before: int | None = None) -> str:
@@ -41,6 +54,9 @@ class TelegramFeedLoader(FeedLoader):
         self._seen: set[str] = set()
         self._before: int | None = None
         self._done = False
+        # 上一页认不出帖子号（data-post 的形态变了，站点改版）：那一页照常上屏，
+        # 再要翻页时报人话，不裸抛 ValueError、也不悄悄当成到头
+        self._cursor_lost = False
 
     @property
     def done(self) -> bool:
@@ -49,13 +65,18 @@ class TelegramFeedLoader(FeedLoader):
     async def load_more(self) -> list[FeedItem]:
         if self._done:
             return []
+        if self._cursor_lost:
+            raise SourceError(t("errors.telegram_cursor", name=self._channel))
         html = await fetch_channel_html(self._channel, self._before)
         items = parse_channel_html(html, channel=self._channel, label=self._label)
         new = dedup_append(self.items, self._seen, items[::-1])
         if not new:
             self._done = True  # 翻到头（或该 before 段空页）：真到头不再打扰
             return []
-        self._before = min(int(it.id.rsplit("/", 1)[-1]) for it in new)
+        if (before := _before_cursor(new)) is None:
+            self._cursor_lost = True
+        else:
+            self._before = before
         return new
 
 

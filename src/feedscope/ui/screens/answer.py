@@ -60,7 +60,7 @@ class AnswerScreen(PagedReadingScreen):
     # 共享样式走 ReadingScreen.DEFAULT_CSS
     CSS = READING_CSS + """
     .comments-header { padding: 1 2; text-style: bold; }
-    #cm-loading { padding: 1 2; }
+    .cm-status { padding: 1 2; }
     """
 
     _worker_group = "comments"  # 评论首载/重试/翻页同组互斥（换楼层整组取消）
@@ -136,13 +136,18 @@ class AnswerScreen(PagedReadingScreen):
             classes="tail-line tail-hint",
         )
 
+    _STATUS = ".cm-status"  # 评论状态行（加载中 / 首载失败）的寻址类名，见 _render_doc 的说明
+
     # ---- 渲染 ----
 
     async def _render_doc(self) -> None:
         """整个回答详情上屏（单次 mount = 单次布局）；评论未到先占位。"""
         ans = self._answer
         # 正文部件不带 id（换楼层时新旧内容同帧并存，见 PagedReadingScreen._replace_body
-        # 与 DetailScreen._render_doc 的说明）；留 id 的只有状态行 #cm-loading
+        # 与 DetailScreen._render_doc 的说明）；状态行也不带，寻址走类名 .cm-status——
+        # 评论还在加载时按 ←/→，屏上压暗的旧内容里就有一行占位，新内容再挂一个同 id
+        # 的会撞 DuplicateIds（整个 TUI 带着异常退出）。这行与 hint 不同时存在：
+        # 评论 loader 一到手，_load_comments 先摘掉它再挂尾行
         title = Static(
             escape(t("read.answer_title", author=ans.author, unit=self._floor_unit)),
             classes="read-title",
@@ -171,11 +176,11 @@ class AnswerScreen(PagedReadingScreen):
             widgets.append(
                 Static(
                     f"[red]{t('read.comments_failed_retry', text=escape(self._comments_error))}[/red]",  # noqa: E501
-                    id="cm-loading",
+                    classes="cm-status",
                 )
             )
         else:
-            widgets.append(Label(t("read.unit_loading", unit=self._unit), id="cm-loading"))
+            widgets.append(Label(t("read.unit_loading", unit=self._unit), classes="cm-status"))
             self._hint = self._hint_widget()
             widgets.append(self._hint)
         await self._replace_body(widgets)
@@ -223,15 +228,16 @@ class AnswerScreen(PagedReadingScreen):
             self._note_auth_failure(exc)  # 会话失效要记账（Ctrl+U 直给登录框）
             # 失败文案存下来：resize 重排也要还原成失败态，不能变回「加载中」
             self._comments_error = feedback.failure_text(self.source, exc)
-            feedback.fail(self.app, self.source, exc, action="feedback.action_comments_failed")
+            if not self._note_first_load_failure(exc):  # 限流的提示已在那里给过
+                feedback.fail(self.app, self.source, exc, action="feedback.action_comments_failed")
             self._swap_status(
-                "#cm-loading",  # 带 #：query 吃 CSS 选择器，裸 id 串会 InvalidQueryFormat
+                self._STATUS,
                 f"[red]{t('read.comments_failed_retry', text=escape(self._comments_error))}[/red]",
             )
             return
         # done 与有没有评论无关：最后一页即使非空也已到头，尾行该换 EOF 标记
         self._exhausted = self.loader.done
-        for w in self.query("#cm-loading"):
+        for w in self.query(self._STATUS):
             await w.remove()
         if self.loader.comments:
             await self._mount_batch(self.loader.comments)
@@ -264,7 +270,7 @@ class AnswerScreen(PagedReadingScreen):
 
     async def _retry(self) -> None:
         """评论首载失败后的原地重试（与问题屏首载重试同动线）。"""
-        for w in self.query("#cm-loading"):
+        for w in self.query(self._STATUS):
             if isinstance(w, Static):
                 w.update(t("read.unit_loading", unit=self._unit))
         await self._load_comments()

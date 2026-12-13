@@ -40,12 +40,10 @@ def get_client() -> httpx.AsyncClient:
     return _client
 
 
-def retry_after_seconds(headers: Mapping[str, str]) -> float | None:
-    """Retry-After 响应头给的秒数；没带、或不是「延迟秒数」形态（HTTP 日期）给 None。
+def retry_after_value(value: str | None) -> float | None:
+    """Retry-After 头的值 -> 秒数；没带、或不是「延迟秒数」形态（HTTP 日期）给 None。
 
-    限流冷却的时长以它为准（见 ui/scroll_load.cooldown_for）。只认最常见的
-    「多少秒后再来」写法：HTTP 日期形态当没给，UI 走固定冷却。"""
-    value = headers.get("Retry-After")
+    两条取数通道共用（httpx 的响应头 / 通道页签 fetch 从页内带回的同一个头）。"""
     if value is None:
         return None
     try:
@@ -53,6 +51,14 @@ def retry_after_seconds(headers: Mapping[str, str]) -> float | None:
     except ValueError:
         return None
     return seconds if seconds > 0 else None
+
+
+def retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    """Retry-After 响应头给的秒数；没带、或不是「延迟秒数」形态（HTTP 日期）给 None。
+
+    限流冷却的时长以它为准（见 ui/scroll_load.cooldown_for）。只认最常见的
+    「多少秒后再来」写法：HTTP 日期形态当没给，UI 走固定冷却。"""
+    return retry_after_value(headers.get("Retry-After"))
 
 
 async def get(

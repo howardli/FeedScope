@@ -144,6 +144,7 @@ class VirtualList(ScrollView, can_focus=True):
         self._laid = 0
         self._styles: dict[str, RowStyle] = {}  # 解析过的行样式（见 _row_style）
         self._hover: int | None = None  # 鼠标底下那一行
+        self._mouse_y: int | None = None  # 鼠标在内容区的行；None = 鼠标不在列表上
 
     # ---- 行集 ----
 
@@ -297,6 +298,7 @@ class VirtualList(ScrollView, can_focus=True):
         # 硬对齐行首反倒会把滚到半行里的视口拽一下）
         if keep_top and reflowed_all and top is not None:
             self.scroll_to_row(top, top=True)
+        self._sync_hover()  # 行集 / 行高变了：鼠标底下压着的可能是另一行了
 
     def _size_updated(
         self, size: Size, virtual_size: Size, container_size: Size, layout: bool = True
@@ -508,12 +510,26 @@ class VirtualList(ScrollView, can_focus=True):
         self.action_select_cursor()
 
     def _on_mouse_move(self, event: events.MouseMove) -> None:
-        hover = self.row_at(self.scroll_offset.y + event.y)
+        self._mouse_y = event.y  # 记下鼠标在哪：内容在它底下动的时候要重算
+        self._sync_hover()
+
+    def _on_leave(self, event: events.Leave) -> None:
+        self._mouse_y = None
+        self._set_hover(None)
+
+    def _sync_hover(self) -> None:
+        """悬停行 = 此刻压在鼠标底下的那一行。鼠标没动而内容动了（滚轮 / 键盘滚动、
+        行集换了、改宽重折）也要重算——不然亮着的是已经滚开的那一行，鼠标底下那行
+        反而不亮，直到鼠标再动一下（终端的滚轮事件后面不一定跟一次移动事件）。"""
+        y = self._mouse_y
+        self._set_hover(None if y is None else self.row_at(self.scroll_offset.y + y))
+
+    def _set_hover(self, hover: int | None) -> None:
         if hover != self._hover:
             self._repaint_row(self._hover)
             self._hover = hover
             self._repaint_row(hover)
 
-    def _on_leave(self, event: events.Leave) -> None:
-        self._repaint_row(self._hover)
-        self._hover = None
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        self._sync_hover()  # 内容在静止的鼠标底下走了

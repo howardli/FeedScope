@@ -110,6 +110,45 @@ def test_eval_second_failure_propagates(make_tab) -> None:
     assert page.closed
 
 
+def test_eval_heal_keeps_a_page_another_call_reopened(make_tab) -> None:
+    """evaluate 不在会话锁里：它失败的同时，并发的另一个调用可能已经重开并换上了
+    新页签——自愈只弃自己那只，不能把人家刚开的活页签也丢成孤儿（每次都弃的话
+    自愈越多漏得越多，还得多开一只）。"""
+    dead, live, spare = FakePage(nav_failures=5), FakePage(), FakePage()
+    tab, session = make_tab(dead, live, spare)
+
+    async def run() -> None:
+        assert await tab.get() is dead
+
+        async def dying_evaluate(script: str, arg=None):
+            dead.closed = True  # 这只确实死了
+            tab._page = await tab.get()  # 并发的调用抢先一步重开：_page 已是新的那只
+            raise RuntimeError(_NAV_ERR)
+
+        dead.evaluate = dying_evaluate  # type: ignore[method-assign]
+        assert await tab.eval("x") == {"ok": None}, "重试落在人家刚开的活页签上"
+
+    asyncio.run(run())
+    assert dead.closed and not live.closed and not spare.closed
+    assert session.opens == 2 and tab._page is live, "活页签没被弃掉，也没再多开一只"
+
+
+def test_reset_closes_the_parked_page(make_tab) -> None:
+    """自愈用的 reset：弃掉的页签真关掉（只置 None 会在 context 里留成孤儿页，
+    浏览器会话关闭前一直占内存——X 每次重割都走这条路），下一次取再开新的。"""
+    tab, session = make_tab()
+    page = asyncio.run(tab.get())
+    asyncio.run(tab.reset())
+    assert page.closed and tab._page is None
+    asyncio.run(tab.get())
+    assert session.opens == 2
+
+    # 还没开过页签就 reset：什么都不做
+    tab, session = make_tab()
+    asyncio.run(tab.reset())
+    assert session.opens == 0
+
+
 def test_check_failure_closes_page_and_propagates(make_tab) -> None:
     """开页校验（登录墙等）失败：页签关掉再上交，不留半开的孤儿页。"""
     page = FakePage()
@@ -168,10 +207,10 @@ def _fetch_tab(monkeypatch: pytest.MonkeyPatch, result) -> tuple[ChannelTab, Fet
 def test_fetch_json_body_and_args(monkeypatch) -> None:
     """成功路径：__body 解包、(None, 正文) 返回、参数原样透传给页签 JS。"""
     tab, page = _fetch_tab(monkeypatch, {"__body": {"data": [1]}})
-    status, body = asyncio.run(
+    status, body, retry_after = asyncio.run(
         tab.fetch("https://x/api", source="测试", headers={"a": "1"}, referrer="https://r/")
     )
-    assert status is None and body == {"data": [1]}
+    assert status is None and body == {"data": [1]} and retry_after is None
     url, headers, cookie_headers, referrer, as_text = page.args[0]
     assert (
         url == "https://x/api"
@@ -186,7 +225,7 @@ def test_fetch_text_body_saves_sample(monkeypatch, tmp_path) -> None:
     """as_text 拿 HTML 正文并顺手落样本（probe 改版修复流水线三源同权）。"""
     monkeypatch.setenv("FEEDSCOPE_SAMPLE_DIR", str(tmp_path))
     tab, _page = _fetch_tab(monkeypatch, {"__body": "<html>x</html>"})
-    status, body = asyncio.run(tab.fetch("https://x/a", source="测试", as_text=True))
+    status, body, _retry_after = asyncio.run(tab.fetch("https://x/a", source="测试", as_text=True))
     assert status is None and body == "<html>x</html>"
     assert any("a" in p.name for p in tmp_path.iterdir())
 
@@ -195,9 +234,25 @@ def test_fetch_status_surfaces_no_sample(monkeypatch, tmp_path) -> None:
     """非 2xx：状态码原样上交（语义转译归各源），正文空不落样本。"""
     monkeypatch.setenv("FEEDSCOPE_SAMPLE_DIR", str(tmp_path))
     tab, _page = _fetch_tab(monkeypatch, {"__status": 403})
-    status, body = asyncio.run(tab.fetch("https://x/a", source="测试"))
-    assert status == 403 and body is None
+    status, body, retry_after = asyncio.run(tab.fetch("https://x/a", source="测试"))
+    assert status == 403 and body is None and retry_after is None
     assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_status_carries_retry_after(monkeypatch) -> None:
+    """非 2xx 带 Retry-After：页内 fetch 读得到（同源响应）就一起带回，秒数形态才认
+    （HTTP 日期当没给）——知乎 / Reddit / X 这三个最严的限流站点据此按对方说的
+    时长冷却，而不是一律固定 30 秒（core/http.py 的同一条约定）。"""
+    assert 'r.headers.get("Retry-After")' in browser._FETCH_JS, "页内脚本要读这个头"
+    tab, _page = _fetch_tab(monkeypatch, {"__status": 429, "__retry_after": "120"})
+    status, body, retry_after = asyncio.run(tab.fetch("https://x/api", source="测试"))
+    assert (status, body, retry_after) == (429, None, 120.0)
+
+    tab, _page = _fetch_tab(monkeypatch, {"__status": 429, "__retry_after": "Wed, 21 Oct 2026 07:28:00 GMT"})
+    assert asyncio.run(tab.fetch("https://x/api", source="测试"))[2] is None, "HTTP 日期形态：当没给"
+
+    tab, _page = _fetch_tab(monkeypatch, {"__body": {"data": []}, "__retry_after": "5"})
+    assert asyncio.run(tab.fetch("https://x/api", source="测试"))[2] is None, "成功响应不带冷却"
 
 
 def test_fetch_error_and_garbage_are_source_error(monkeypatch) -> None:
@@ -222,7 +277,7 @@ def test_fetch_json_mode_rejects_non_object_body(monkeypatch) -> None:
         asyncio.run(tab.fetch("https://x/api", source="测试"))
     # as_text=True 的同一正文是正常 HTML 响应（Reddit 通道），不受影响
     tab, _page = _fetch_tab(monkeypatch, {"__body": "<html>login</html>"})
-    status, body = asyncio.run(tab.fetch("https://x/a", source="测试", as_text=True))
+    status, body, _retry_after = asyncio.run(tab.fetch("https://x/a", source="测试", as_text=True))
     assert status is None and body == "<html>login</html>"
 
 
