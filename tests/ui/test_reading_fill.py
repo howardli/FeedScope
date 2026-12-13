@@ -517,7 +517,8 @@ def test_short_comment_thread_loads_to_its_end(short_registry) -> None:
             answer = await _open_answer(pilot, app, detail)
             body = answer.query_one("#answer-body-scroll", VerticalScroll)
             assert len(answer.loader.comments) >= 4, "首批铺不满：自己续拉"
-            assert _content(body) >= VIEW or answer._exhausted
+            # 正好铺满时多取一批（视口滚不动的话，下面这一下滚动是空操作，预取没有触发源）
+            assert _content(body) > VIEW or answer._exhausted, "内容溢出视口：滚得动"
 
             body.scroll_to(y=1, animate=False)
             assert await settle(pilot, lambda: answer._exhausted), "滚一下：接着取到头"

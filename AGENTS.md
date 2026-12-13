@@ -110,7 +110,8 @@ cli ──► commands ──► services ──► sources ──► core
 - 主屏家族：状态各层自己初始化自己声明的，跨层的动线抽成协作者
   （`ui/screens/main_feed.py` 的 `FeedFlow`、`main_resume.py` 的 `ResumeTracker`）；
   归属表在 `ui/screens/__init__.py` 的 docstring，新状态先想清楚归谁
-- 列表与阅读屏自己补货：首批铺满视口，用户往下走、视口底边离已加载内容不足一屏就预取；
+- 列表与阅读屏自己补货：首批铺满视口（正好铺满、滚不动的话再多取一批——滚动触发不了
+  预取），用户往下走、视口底边离已加载内容不足一屏就预取；
   要不要补只由 `ui/layout.needs_more` 判，引擎只有 `ui/scroll_load.ScrollLoad` 一台——主列表
   （`FeedFlow.fill`）、详情屏楼层与回答屏评论（`PagedReadingScreen.fill`）都只是它的宿主：
   回答「能不能取、到没到头、内容多高、取一批」。触发（滚动 / 光标 / 改尺寸 / 重排收尾 /

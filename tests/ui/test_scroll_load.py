@@ -127,6 +127,21 @@ def test_keeps_taking_until_the_viewport_is_full() -> None:
     assert host.auto_flags == [False, True, True], "首批按触发方式，续拉都是自动"
 
 
+def test_exact_fit_is_topped_up_until_the_view_can_scroll() -> None:
+    """正好铺满（内容高 == 视口高）时视口滚不动：滚动事件永远不发、光标走到末行也没有
+    滚动，滚动预取没有触发源。所以正好铺满按没铺满算，再取一批让内容溢出视口；本来就
+    没有那么多的（到头）不多发请求。"""
+    host = FakeHost([10, 2, 10], content=0, view=10)
+
+    asyncio.run(_engine(host).load(auto=True))
+
+    assert host.content == 12 and host.takes == 2, "正好铺满后再取一批，内容溢出视口"
+
+    host = FakeHost([10], content=0, view=10)
+    asyncio.run(_engine(host).load(auto=True))
+    assert host.content == 10 and host.takes == 1, "到头了：不多发请求"
+
+
 def test_prefetch_keeps_a_screen_of_runway() -> None:
     # 离底 6 行（60 - 20 - 34），在预取区里：取一批后还差，再取一批就出了预取区
     host = FakeHost([10, 30], content=60, view=34, scroll_y=20)
@@ -243,7 +258,8 @@ def test_queued_manual_runs_in_the_same_round() -> None:
     """在途时按 Ctrl+N：这一轮跑完接着取一批，且在同一个 worker 里续——
     在途标记不松，等它的 wait_idle 不会在两批之间放人过去。"""
     first, second = asyncio.Event(), asyncio.Event()
-    host = Gated([10, 10], [first, second], content=0, view=10)  # 一批就铺满
+    # 一批就超过一屏：正好铺满不算铺满（视口滚不动时要多取一批，见 needs_more）
+    host = Gated([12, 10], [first, second], content=0, view=10)
     engine = ScrollLoad(host, None, group="test")
 
     async def run() -> None:
@@ -255,7 +271,7 @@ def test_queued_manual_runs_in_the_same_round() -> None:
         engine.manual()
         engine.manual()  # 连按两次：只续一批
 
-        first.set()  # 放第一批：铺满，本该收尾——但排了队，接着取
+        first.set()  # 放第一批：超过一屏，本该收尾——但排了队，接着取
         while host.gates:  # 第二道闸被取走 = 排队的那一批已经在取了
             await asyncio.sleep(0)
         assert host.takes == 1 and engine.busy, "排队的手动一批在同一个 worker 里续上了"
@@ -273,7 +289,7 @@ def test_queued_manual_runs_in_the_same_round() -> None:
 def test_queued_manual_at_the_end_answers_no_more() -> None:
     """在途的那批正好取尽：排队的那一下按键成了「到头」——给反馈，不再取。"""
     gate = asyncio.Event()
-    host = Gated([10], [gate], content=0, view=10)
+    host = Gated([12], [gate], content=0, view=10)  # 一批就超过一屏
 
     async def run() -> None:
         engine = ScrollLoad(host, None, group="test")
@@ -328,12 +344,12 @@ def test_prefetch_request_during_a_run_is_not_lost() -> None:
     """不带预取语义的一轮在途（首屏攒批）时滚进了预取区：这次触发不能丢——在途那轮
     收尾的那次判定按预取量。修复前 request 见在途直接返回，用户停在预取区里却没有
     东西在加载，要等下一次滚动才动。"""
-    # 一批正好铺满视口；铺满后离底 0 行 = 在预取区里
+    # 一批 12 行超过视口 10 行（正好铺满不算铺满）；离底 2 行 = 在预取区里
     host = Gated([10, 10], [], content=0, view=10)
     engine = ScrollLoad(host, FakeOwner(), group="test")
 
     async def run(triggered: bool) -> int:
-        host.batches, host.content, host.takes = [10, 10], 0, 0
+        host.batches, host.content, host.takes = [12, 10], 0, 0
         gate = asyncio.Event()
         host.gates = [gate]
         task = asyncio.create_task(engine.load(auto=True))  # 触发它的是「没铺满」
@@ -346,7 +362,7 @@ def test_prefetch_request_during_a_run_is_not_lost() -> None:
         return host.takes
 
     assert asyncio.run(run(triggered=True)) == 2, "收尾那次判定按预取量：接着取了一批"
-    assert asyncio.run(run(triggered=False)) == 1, "没有预取触发：铺满就收尾（判定没被放宽）"
+    assert asyncio.run(run(triggered=False)) == 1, "没有预取触发：超过一屏就收尾（判定没被放宽）"
     assert not engine._pending_prefetch, "记下的触发随那一轮作废，不留给下一轮"
 
 

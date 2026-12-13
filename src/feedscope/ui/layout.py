@@ -84,8 +84,11 @@ def needs_more(
     """滚动容器要不要取下一批（滚动自动加载的几何判据，只有这一处；主列表、
     详情屏的楼层、回答屏的评论共用，引擎在 ui/scroll_load.py）：
 
-    - 没铺满（已上屏的内容比视口矮）→ 要：首批上屏、追加、改高之后都续拉到
-      铺满，除非本来就没那么多
+    - 不超过一屏（已上屏的内容比视口矮，或者正好一样高）→ 要：首批上屏、追加、
+      改高之后都续拉到超过一屏，除非本来就没那么多。正好一样高也算，是因为这时
+      视口滚不动（max_scroll 为 0）：滚动事件永远不发，光标走到末行也没有滚动——
+      滚动预取没有触发源，只剩 Ctrl+N。多取一批让内容溢出视口，之后才滚得动、
+      续得上
     - prefetch（用户在往下走）且视口底边进了预取区——离已加载内容的底部不足
       PREFETCH_SCREENS 屏 → 要：等真滚到底再取，一次请求的往返里内容就停住
       不动了。铺不满的容器滚不动，对它恒为真，所以没并进上一条
@@ -93,7 +96,7 @@ def needs_more(
     content_height 是已上屏内容的高度——阅读屏是子部件的外高之和，主列表是各行行高
     之和（ui/virtual_list.VirtualList.content_height）——不能拿 Textual 的
     virtual_size.height 顶替：后者最小等于容器尺寸，内容再少也判不出「没铺满」。"""
-    if content_height < view_height:
+    if content_height <= view_height:
         return True
     return prefetch and (
         content_height - scroll_y - view_height <= PREFETCH_SCREENS * view_height

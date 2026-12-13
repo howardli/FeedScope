@@ -232,6 +232,23 @@ async def _fill_flow() -> None:
         assert view.scroll_y == 0, "补货不动视口"
 
 
+def test_exact_fit_first_page_is_topped_up_so_the_list_can_scroll(paged_registry) -> None:
+    """首批正好铺满视口（内容高 == 视口高）：列表滚不动，End / ↓ 走到末行也不会有滚动
+    事件，滚动预取没有触发源——修复前只剩 Ctrl+N。正好铺满按没铺满算：首屏多取一批，
+    内容溢出视口，之后的滚动 / 光标移动照常触发预取。"""
+
+    async def run() -> None:
+        app = FeedScopeApp()
+        async with app.run_test(size=(90, 83)) as pilot:  # 83 行终端 → 列表视口 80 行 = 首批 40 行 × 2
+            assert await settle(pilot, lambda: len(app.main.items) == 42), "正好铺满：多取一批"
+            view = main_list(app)
+            assert _loads(app) == 1, "溢出视口之后就停，不多拉"
+            assert view.content_height > view.size.height and view.max_scroll_y > 0, "滚得动了"
+            assert view.scroll_y == 0, "补货不动视口"
+
+    asyncio.run(run())
+
+
 def test_short_feed_is_not_fetched_again(fill_registry, monkeypatch) -> None:
     """本来就铺不满的流：不为铺满视口多发请求。"""
     _paged(monkeypatch, first=3, sizes=())
