@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-13
+
 ### Fixed
 
 - When the loaded content was exactly as tall as the viewport, the list or reading screen could not scroll at all, so scrolling — or moving the cursor to the last row with `End` / `↓` — never triggered loading more; only `Ctrl+N` did. Content that exactly fills the viewport now counts as not yet full, so one more batch is fetched and the view can scroll. (The same race made one reading-screen test fail on a slow CI runner.)
@@ -213,6 +215,7 @@ Initial release.
 - Editor-inspired VS Code Dark+ theme; every keybinding is a non-printing key (works while an IME is active); top tab bar and sidebar are clickable
 - Layout-change self-check: 0 items parsed → immediate "site may have changed" error; `feedscope probe` inspects all sources with raw samples saved to disk; `feedscope doctor` environment self-check; `feedscope rss` CLI for subscription management
 
+[0.7.1]: https://github.com/howardli/FeedScope/releases/tag/v0.7.1
 [0.7.0]: https://github.com/howardli/FeedScope/releases/tag/v0.7.0
 [0.6.0]: https://github.com/howardli/FeedScope/releases/tag/v0.6.0
 [0.5.0]: https://github.com/howardli/FeedScope/releases/tag/v0.5.0
